@@ -1,40 +1,48 @@
-use std::collections::HashMap;
-use std::env;
-use std::fs::File;
+use lalrpop_util::lalrpop_mod;
+use std::fs::{read_to_string, File};
 use std::io::{Result, Write};
-use lazy_static::lazy_static;
 
-lazy_static! {
-  static ref GENERATOR: HashMap<&'static str, &'static str> = {
-    let mut map = HashMap::new();
-    map.insert("-koopa", r#"fun @main(): i32 {
-%entry:
-  ret 0
-}
-"#);
-    map.insert("-riscv", r#"  .text
-  .globl main
-main:
-  li a0, 0
-  ret
-"#);
-    map.insert("-perf", r#"  .text
-  .globl main
-main:
-  li a0, 0
-  ret
-"#);
-    map
-  };
-}
+use crate::command_line_args::{CommandLineArgs, CompilerMode};
+
+pub mod ast;
+use crate::ast::GenerateIR;
+
+mod command_line_args;
+
+mod asm;
+use crate::asm::GenerateAsm;
+mod riscv_instr;
+
+lalrpop_mod!(sysy);
+
 
 fn main() -> Result<()> {
-  let mut args = env::args();
-  args.next();
-  let mode = args.next().unwrap();
-  args.next();
-  args.next();
-  let output = args.next().unwrap();
-  let mut file = File::create(output)?;
-  write!(file, "{}", GENERATOR[mode.as_str()])
+  let command_line_args = CommandLineArgs::parse().unwrap();
+
+  let input = read_to_string(command_line_args.input_file)?;
+
+  // 调用 lalrpop 生成的 parser 解析输入文件
+  let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
+  let mut file = File::create(command_line_args.output_file).unwrap();
+  // 输出解析得到的 AST
+  // println!("{:#?}", ast);
+  let koopa_ir = ast.generate_string_ir().unwrap(); 
+  match command_line_args.mode {
+    CompilerMode::Koopa => {
+      file.write_all(koopa_ir.as_bytes())?;
+    }
+    CompilerMode::Riscv => {
+      let driver = koopa::front::Driver::from(koopa_ir);
+      let program = driver.generate_program().unwrap();
+      let mut visitor: asm::AsmVisitor = asm::AsmVisitor::new();
+      program.generate_asm(&mut visitor);
+      let riscv_asm = visitor.to_string();
+      file.write_all(riscv_asm.as_bytes())?;
+    }
+    CompilerMode::Perf => {
+
+    }
+  }
+
+  Ok(())
 }
