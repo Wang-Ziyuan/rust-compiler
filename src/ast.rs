@@ -1,3 +1,5 @@
+use koopa::ir::{builder::{BasicBlockBuilder, LocalInstBuilder, ValueBuilder}, FunctionData, Type};
+
 #[derive(Debug)]
 pub struct CompUnit {
     pub func_def: FuncDef,
@@ -16,6 +18,16 @@ pub enum FuncType {
     Void,
 }
 
+impl FuncType {
+    fn get_koopa_type(&self) -> koopa::ir::Type {
+        match self {
+            FuncType::Int => Type::get_i32(),
+            FuncType::Void => Type::get_unit(),
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Block {
     pub stmt: Stmt,
@@ -23,7 +35,31 @@ pub struct Block {
 
 #[derive(Debug)]
 pub struct Stmt {
-    pub num: i32,
+    pub expr: Box<Expr>,
+}
+
+#[derive(Debug)]
+pub struct Expr {
+    pub unary_expr: Box<UnaryExpr>,
+}
+
+#[derive(Debug)]
+pub enum PrimaryExpr {
+    Expr(Box<Expr>),
+    Num(i32),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum UnaryOp {
+    Plus,
+    Minus,
+    Not,
+}
+
+#[derive(Debug)]
+pub enum UnaryExpr {
+    PrimaryExpr(Box<PrimaryExpr>),
+    UnaryExpr(UnaryOp, Box<UnaryExpr>),
 }
 
 #[derive(Debug)]
@@ -32,44 +68,82 @@ pub enum IRError {
 }
 
 pub trait GenerateIR {
-    fn generate_string_ir(&self) -> Result<String, IRError>;
+    fn generate_ir(&self) -> koopa::ir::Program;
 }
 
 impl GenerateIR for CompUnit {
-    fn generate_string_ir(&self) -> Result<String, IRError> {
-        self.func_def.generate_string_ir()
+    fn generate_ir(&self) -> koopa::ir::Program {
+        let mut program = koopa::ir::Program::new();
+        generate_ir_func_def(&self.func_def, &mut program);
+        program
     }
 }
 
-impl GenerateIR for FuncDef {
-    fn generate_string_ir(&self) -> Result<String, IRError> {
-        Ok(
-            format!("fun @{}(): {} {{\n %entry:\n {}\n}}",
-                self.ident,
-                self.func_type.generate_string_ir()?,
-                self.block.generate_string_ir()?
-            )
-        )
+fn add_instr(func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, value: koopa::ir::Value) {
+    func_data.layout_mut().bb_mut(*basic_block).insts_mut().push_key_back(value);
+}
+
+fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program) {
+    let func = program.new_func(FunctionData::new(
+        format!("@{}", func_def.ident),
+        vec![],
+        func_def.func_type.get_koopa_type()));
+    let mut func_data = program.func_mut(func);
+    generate_ir_block(&func_def.block, &mut func_data);
+}
+
+fn generate_ir_block(block: &Block, func_data: &mut FunctionData) -> koopa::ir::BasicBlock {
+    let mut entry = func_data.dfg_mut().new_bb().basic_block(Some("%entry".into()));
+    let _ = func_data.layout_mut().bbs_mut().push_key_back(entry);
+    generate_ir_stmt(&block.stmt, func_data,  &mut entry);
+    entry
+}
+
+fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
+    -> koopa::ir::Value {
+    let ans = generate_ir_expr(&stmt.expr, func_data, basic_block);
+    let ret = func_data.dfg_mut().new_value().ret(Some(ans));
+    add_instr(func_data, basic_block, ret);
+    ret
+}
+
+fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
+    -> koopa::ir::Value {
+    generate_ir_unary_expr(&expr.unary_expr, func_data, basic_block)
+}
+
+fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match unary_expr {
+        UnaryExpr::PrimaryExpr(primary_expr) => {
+            generate_ir_primary_expr(primary_expr, func_data, basic_block)
+        }
+        UnaryExpr::UnaryExpr(unary_op, unary_expr) => {
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block);
+            let zero = func_data.dfg_mut().new_value().integer(0);
+            let op_value = match unary_op {
+                UnaryOp::Plus => right_value,
+                UnaryOp::Minus => func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Sub, zero, right_value),
+                UnaryOp::Not => func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Eq, zero, right_value),
+                _ => unreachable!(),
+            };
+            if (*unary_op) != UnaryOp::Plus {
+                add_instr(func_data, basic_block, op_value);
+            }
+            op_value
+        } 
+        _ => unreachable!(),
     }
 }
 
-impl GenerateIR for Block {
-    fn generate_string_ir(&self) -> Result<String, IRError> {
-        Ok(self.stmt.generate_string_ir()?)
-    }
-}
-
-impl GenerateIR for Stmt {
-    fn generate_string_ir(&self) -> Result<String, IRError> {
-        Ok(format!("  ret {}", self.num))
-    }
-}
-
-impl GenerateIR for FuncType {
-    fn generate_string_ir(&self) -> Result<String, IRError> {
-        match self {
-            FuncType::Int => Ok("i32".to_string()),
-            FuncType::Void => Ok("void".to_string()),
+fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match primary_expr { 
+        PrimaryExpr::Expr(expr) => {
+            generate_ir_expr(expr, func_data, basic_block)
+        }
+        PrimaryExpr::Num(num) => {
+            func_data.dfg_mut().new_value().integer(*num)
         }
     }
 }

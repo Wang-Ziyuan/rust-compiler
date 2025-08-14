@@ -21,7 +21,25 @@ FuncType: FuncType = "int" => FuncType::Int;
 
 Block: Block = "{" <stmt: Stmt> "}" => Block { <> };
 
-Stmt: Stmt = "return" <num: Number> ";" => Stmt { <> };
+Stmt: Stmt = "return" <expr: Expr> ";" => Stmt { <> };
+
+Expr : Box<Expr> = <unary_expr: UnaryExpr> => Box::new(Expr { <> });
+
+PrimaryExpr : Box<PrimaryExpr> = {
+  "(" <expr: Expr> ")" =>  Box::new(PrimaryExpr::Expr(<>)),
+  <num: Number> => Box::new(PrimaryExpr::Num(<>)),
+}
+
+UnaryExpr : Box<UnaryExpr> = {
+  <primary_expr: PrimaryExpr> => Box::new(UnaryExpr::PrimaryExpr(<>)),
+  <unary_op: UnaryOp> <unary_expr: UnaryExpr> => Box::new(UnaryExpr::UnaryExpr(<>)),
+}
+
+UnaryOp: UnaryOp = {
+  "+" => UnaryOp::Plus,
+  "-" => UnaryOp::Minus,
+  "!" => UnaryOp::Not,
+}
 
 Number: i32 = <num: IntConst> => <>;
 

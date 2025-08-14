@@ -24,16 +24,17 @@ fn main() -> Result<()> {
   // 调用 lalrpop 生成的 parser 解析输入文件
   let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
   let mut file = File::create(command_line_args.output_file).unwrap();
-  // 输出解析得到的 AST
+
   // println!("{:#?}", ast);
-  let koopa_ir = ast.generate_string_ir().unwrap(); 
+  let program = ast.generate_ir(); 
   match command_line_args.mode {
     CompilerMode::Koopa => {
-      file.write_all(koopa_ir.as_bytes())?;
+      let mut gen = koopa::back::KoopaGenerator::new(Vec::new());
+      gen.generate_on(&program).unwrap();
+      let text_form_ir = std::str::from_utf8(&gen.writer()).unwrap().to_string();
+      file.write_all(text_form_ir.as_bytes())?;
     }
     CompilerMode::Riscv => {
-      let driver = koopa::front::Driver::from(koopa_ir);
-      let program = driver.generate_program().unwrap();
       let mut visitor: asm::AsmVisitor = asm::AsmVisitor::new();
       program.generate_asm(&mut visitor);
       let riscv_asm = visitor.to_string();
