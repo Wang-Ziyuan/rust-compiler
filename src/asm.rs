@@ -88,6 +88,11 @@ fn get_riscv_op_type(op: &koopa::ir::BinaryOp) -> RiscvOpType {
         koopa::ir::BinaryOp::Mul => RiscvOpType::Mul,
         koopa::ir::BinaryOp::Div => RiscvOpType::Div,
         koopa::ir::BinaryOp::Mod => RiscvOpType::Mod,
+        koopa::ir::BinaryOp::And => RiscvOpType::And,
+        koopa::ir::BinaryOp::Or => RiscvOpType::Or,
+        koopa::ir::BinaryOp::Xor => RiscvOpType::Xor,
+        koopa::ir::BinaryOp::Lt => RiscvOpType::Slt,
+        koopa::ir::BinaryOp::Gt => RiscvOpType::Sgt,
         _ => unreachable!(),    
     }
 }
@@ -127,7 +132,8 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
         }
         ValueKind::Binary(bin) => {
             match bin.op() {
-                koopa::ir::BinaryOp::Eq => {
+                koopa::ir::BinaryOp::Eq |
+                koopa::ir::BinaryOp::NotEq => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
                     let result_reg = visitor.get_a_free_reg();
@@ -137,11 +143,20 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                         rs1: left_reg, 
                         rs2: right_reg,
                     }));
-                    visitor.add_instr(Box::new(RiscvOpRegRegInstr{
-                        op_type: RiscvOpType::Seqz,
-                        reg1: result_reg.clone(),
-                        reg2: result_reg.clone(),
-                    }));
+                    if bin.op() == koopa::ir::BinaryOp::Eq {
+                        visitor.add_instr(Box::new(RiscvOpRegRegInstr{
+                            op_type: RiscvOpType::Seqz,
+                            reg1: result_reg.clone(),
+                            reg2: result_reg.clone(),
+                        }));
+                    } else {
+                        visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
+                            op_type: RiscvOpType::Sltu,
+                            rd: result_reg.clone(),
+                            rs1: RiscvReg::X0,
+                            rs2: result_reg.clone(),
+                        }));
+                    }
                     visitor.put_a_result(inst, result_reg.clone());
                     Some(result_reg)
                 }
@@ -149,7 +164,12 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 koopa::ir::BinaryOp::Add |
                 koopa::ir::BinaryOp::Mul |
                 koopa::ir::BinaryOp::Div |
-                koopa::ir::BinaryOp::Mod => {
+                koopa::ir::BinaryOp::Mod | 
+                koopa::ir::BinaryOp::And |
+                koopa::ir::BinaryOp::Or |
+                koopa::ir::BinaryOp::Xor |
+                koopa::ir::BinaryOp::Lt |
+                koopa::ir::BinaryOp::Gt => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
                     let result_reg = visitor.get_a_free_reg();
@@ -158,6 +178,29 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                         rd: result_reg.clone(),
                         rs1: left_reg, 
                         rs2: right_reg,
+                    }));
+                    visitor.put_a_result(inst, result_reg.clone());
+                    Some(result_reg)
+                }
+                koopa::ir::BinaryOp::Le |
+                koopa::ir::BinaryOp::Ge => {
+                    let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
+                    let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
+                    let result_reg = visitor.get_a_free_reg();
+                    visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
+                        op_type: if bin.op() == koopa::ir::BinaryOp::Le {
+                            RiscvOpType::Sgt
+                        } else {
+                            RiscvOpType::Slt
+                        },
+                        rd: result_reg.clone(),
+                        rs1: left_reg,
+                        rs2: right_reg,
+                    }));
+                    visitor.add_instr(Box::new(RiscvOpRegRegInstr{
+                        op_type: RiscvOpType::Seqz,
+                        reg1: result_reg.clone(),
+                        reg2: result_reg.clone(),
                     }));
                     visitor.put_a_result(inst, result_reg.clone());
                     Some(result_reg)

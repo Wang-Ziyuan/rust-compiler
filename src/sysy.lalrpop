@@ -23,7 +23,7 @@ Block: Block = "{" <stmt: Stmt> "}" => Block { <> };
 
 Stmt: Stmt = "return" <expr: Expr> ";" => Stmt { <> };
 
-Expr : Box<Expr> = <add_expr: AddExpr> => Box::new(Expr { <> });
+Expr : Box<Expr> = <l_or_expr: LOrExpr> => Box::new(Expr { <> });
 
 PrimaryExpr : Box<PrimaryExpr> = {
   "(" <expr: Expr> ")" =>  Box::new(PrimaryExpr::Expr(<>)),
@@ -45,6 +45,26 @@ AddExpr : Box<AddExpr> = {
   <add_expr: AddExpr> <add_op: BinaryOpLevel2> <mul_expr: MulExpr> => Box::new(AddExpr::AddExpr(<>)),
 }
 
+RelExpr : Box<RelExpr> = {
+  <add_expr: AddExpr> => Box::new(RelExpr::AddExpr(<>)),
+  <rel_expr: RelExpr> <rel_op: RelOp> <add_expr: AddExpr> => Box::new(RelExpr::RelExpr(<>)),
+}
+
+EqExpr : Box<EqExpr> = {
+  <rel_expr: RelExpr> => Box::new(EqExpr::RelExpr(<>)),
+  <eq_expr: EqExpr> <eq_op: EqOp> <rel_expr: RelExpr> => Box::new(EqExpr::EqExpr(<>)),
+}
+
+LAndExpr : Box<LAndExpr> = {
+  <eq_expr: EqExpr> => Box::new(LAndExpr::EqExpr(<>)),
+  <l_and_expr: LAndExpr> "&&" <eq_expr: EqExpr> => Box::new(LAndExpr::LAndExpr(<>)),
+}
+
+LOrExpr : Box<LOrExpr> = {
+  <l_and_expr: LAndExpr> => Box::new(LOrExpr::LAndExpr(<>)),
+  <l_or_expr: LOrExpr> "||" <l_and_expr: LAndExpr> => Box::new(LOrExpr::LOrExpr(<>)),
+}
+
 UnaryOp: UnaryOp = {
   "+" => UnaryOp::Plus,
   "-" => UnaryOp::Minus,
@@ -60,6 +80,18 @@ BinaryOpLevel1: BinaryOpLevel1 = {
 BinaryOpLevel2: BinaryOpLevel2 = {
   "+" => BinaryOpLevel2::Add,
   "-" => BinaryOpLevel2::Sub,
+}
+
+RelOp: RelOp = {
+  "<" => RelOp::Less,
+  ">" => RelOp::Greater,
+  "<=" => RelOp::Leq,
+  ">=" => RelOp::Geq,
+}
+
+EqOp: EqOp = {
+  "==" => EqOp::Eq,
+  "!=" => EqOp::Neq,
 }
 
 Number: i32 = <num: IntConst> => <>;

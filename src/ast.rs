@@ -40,7 +40,7 @@ pub struct Stmt {
 
 #[derive(Debug)]
 pub struct Expr {
-    pub add_expr: Box<AddExpr>,
+    pub l_or_expr: Box<LOrExpr>,
 }
 
 #[derive(Debug)]
@@ -90,6 +90,42 @@ impl BinaryOpLevel2 {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum RelOp {
+    Less,
+    Greater,
+    Leq,
+    Geq,
+}
+
+impl RelOp {
+    fn get_koopa_op_type(&self) -> koopa::ir::BinaryOp {
+        match self {
+            RelOp::Less => koopa::ir::BinaryOp::Lt,
+            RelOp::Greater => koopa::ir::BinaryOp::Gt,
+            RelOp::Leq => koopa::ir::BinaryOp::Le,
+            RelOp::Geq => koopa::ir::BinaryOp::Ge,
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum EqOp {
+    Eq,
+    Neq,
+}
+
+impl EqOp {
+    fn get_koopa_op_type(&self) -> koopa::ir::BinaryOp {
+        match self {
+            EqOp::Eq => koopa::ir::BinaryOp::Eq,
+            EqOp::Neq => koopa::ir::BinaryOp::NotEq,
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum UnaryExpr {
     PrimaryExpr(Box<PrimaryExpr>),
@@ -106,6 +142,30 @@ pub enum MulExpr {
 pub enum AddExpr {
     MulExpr(Box<MulExpr>),
     AddExpr(Box<AddExpr>, BinaryOpLevel2, Box<MulExpr>),
+}
+
+#[derive(Debug)]
+pub enum RelExpr {
+    AddExpr(Box<AddExpr>),
+    RelExpr(Box<RelExpr>, RelOp, Box<AddExpr>),
+}
+
+#[derive(Debug)]
+pub enum EqExpr {
+    RelExpr(Box<RelExpr>),
+    EqExpr(Box<EqExpr>, EqOp, Box<RelExpr>),
+}
+
+#[derive(Debug)]
+pub enum LAndExpr {
+    EqExpr(Box<EqExpr>),
+    LAndExpr(Box<LAndExpr>, Box<EqExpr>),
+}
+
+#[derive(Debug)]
+pub enum LOrExpr {
+    LAndExpr(Box<LAndExpr>),
+    LOrExpr(Box<LOrExpr>, Box<LAndExpr>),
 }
 
 #[derive(Debug)]
@@ -155,7 +215,7 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
 
 fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
     -> koopa::ir::Value {
-    generate_ir_add_expr(&expr.add_expr, func_data, basic_block)
+    generate_ir_lor_expr(&expr.l_or_expr, func_data, basic_block)
 }
 
 fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
@@ -186,6 +246,88 @@ fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, basic_
             let left_value = generate_ir_add_expr(add_expr, func_data, basic_block);
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(binary_op.get_koopa_op_type(), left_value, right_value);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
+}
+
+fn generate_ir_rel_expr(rel_expr: &RelExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match rel_expr {
+        RelExpr::AddExpr(add_expr) => {
+            generate_ir_add_expr(add_expr, func_data, basic_block)
+        }
+        RelExpr::RelExpr(rel_expr, rel_op, add_expr) => {
+            let right_value = generate_ir_add_expr(add_expr, func_data, basic_block);
+            let left_value = generate_ir_rel_expr(rel_expr, func_data, basic_block);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(rel_op.get_koopa_op_type(), left_value, right_value);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
+}
+
+fn generate_ir_eq_expr(eq_expr: &EqExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match eq_expr {
+        EqExpr::RelExpr(rel_expr) => {
+            generate_ir_rel_expr(rel_expr, func_data, basic_block)
+        }
+        EqExpr::EqExpr(eq_expr, eq_op, rel_expr) => {
+            let right_value = generate_ir_rel_expr(rel_expr, func_data, basic_block);
+            let left_value = generate_ir_eq_expr(eq_expr, func_data, basic_block);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(eq_op.get_koopa_op_type(), left_value, right_value);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
+}
+
+fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match land_expr {
+        LAndExpr::EqExpr(eq_expr) => {
+            generate_ir_eq_expr(eq_expr, func_data, basic_block)
+        }
+        LAndExpr::LAndExpr(land_expr, eq_expr) => {
+            let zero = func_data.dfg_mut().new_value().integer(0);
+            let right_value = generate_ir_eq_expr(eq_expr, func_data, basic_block);
+            let right_logit = func_data.dfg_mut().new_value().
+                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
+            add_instr(func_data, basic_block, right_logit);
+            let left_value = generate_ir_land_expr(land_expr, func_data, basic_block);
+            let left_logit = func_data.dfg_mut().new_value().
+                binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
+            add_instr(func_data, basic_block, left_logit);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(koopa::ir::BinaryOp::And, left_logit, right_logit);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
+}
+
+fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match lor_expr {
+        LOrExpr::LAndExpr(land_expr) => {
+            generate_ir_land_expr(land_expr, func_data, basic_block)
+        }
+        LOrExpr::LOrExpr(lor_expr, land_expr) => {
+            let zero = func_data.dfg_mut().new_value().integer(0);
+            let right_value = generate_ir_land_expr(land_expr, func_data, basic_block);
+            let right_logit = func_data.dfg_mut().new_value().
+                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
+            add_instr(func_data, basic_block, right_logit);
+            let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block);
+            let left_logit = func_data.dfg_mut().new_value().
+                binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
+            add_instr(func_data, basic_block, left_logit);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(koopa::ir::BinaryOp::Or, left_logit, right_logit);
             add_instr(func_data, basic_block, op_value);
             op_value
         }
