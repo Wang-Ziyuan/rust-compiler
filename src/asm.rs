@@ -81,6 +81,17 @@ impl GenerateAsm for koopa::ir::FunctionData {
     }
 }
 
+fn get_riscv_op_type(op: &koopa::ir::BinaryOp) -> RiscvOpType {
+    match op {
+        koopa::ir::BinaryOp::Add => RiscvOpType::Add,
+        koopa::ir::BinaryOp::Sub => RiscvOpType::Sub,
+        koopa::ir::BinaryOp::Mul => RiscvOpType::Mul,
+        koopa::ir::BinaryOp::Div => RiscvOpType::Div,
+        koopa::ir::BinaryOp::Mod => RiscvOpType::Mod,
+        _ => unreachable!(),    
+    }
+}
+
 fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &koopa::ir::FunctionData) -> Option<RiscvReg> {
     if let Some(reg) = visitor.get_a_result(inst) {
         return Some(reg);
@@ -134,12 +145,16 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                     visitor.put_a_result(inst, result_reg.clone());
                     Some(result_reg)
                 }
-                koopa::ir::BinaryOp::Sub => {
+                koopa::ir::BinaryOp::Sub | 
+                koopa::ir::BinaryOp::Add |
+                koopa::ir::BinaryOp::Mul |
+                koopa::ir::BinaryOp::Div |
+                koopa::ir::BinaryOp::Mod => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
                     let result_reg = visitor.get_a_free_reg();
                     visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
-                        op_type: RiscvOpType::Sub,
+                        op_type: get_riscv_op_type(&bin.op()),
                         rd: result_reg.clone(),
                         rs1: left_reg, 
                         rs2: right_reg,

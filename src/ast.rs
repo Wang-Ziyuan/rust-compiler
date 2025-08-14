@@ -40,7 +40,7 @@ pub struct Stmt {
 
 #[derive(Debug)]
 pub struct Expr {
-    pub unary_expr: Box<UnaryExpr>,
+    pub add_expr: Box<AddExpr>,
 }
 
 #[derive(Debug)]
@@ -56,10 +56,56 @@ pub enum UnaryOp {
     Not,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum BinaryOpLevel1 {
+    Mul,
+    Div,
+    Mod,
+}
+
+impl BinaryOpLevel1 {
+    fn get_koopa_op_type(&self) -> koopa::ir::BinaryOp {
+        match self {
+            BinaryOpLevel1::Mul => koopa::ir::BinaryOp::Mul,
+            BinaryOpLevel1::Div => koopa::ir::BinaryOp::Div,
+            BinaryOpLevel1::Mod => koopa::ir::BinaryOp::Mod,
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum BinaryOpLevel2 {
+    Add,
+    Sub,
+}
+
+impl BinaryOpLevel2 {
+    fn get_koopa_op_type(&self) -> koopa::ir::BinaryOp {
+        match self {
+            BinaryOpLevel2::Add => koopa::ir::BinaryOp::Add,
+            BinaryOpLevel2::Sub => koopa::ir::BinaryOp::Sub,
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum UnaryExpr {
     PrimaryExpr(Box<PrimaryExpr>),
     UnaryExpr(UnaryOp, Box<UnaryExpr>),
+}
+
+#[derive(Debug)]
+pub enum MulExpr {
+    UnaryExpr(Box<UnaryExpr>),
+    MulExpr(Box<MulExpr>, BinaryOpLevel1, Box<UnaryExpr>),
+}
+
+#[derive(Debug)]
+pub enum AddExpr {
+    MulExpr(Box<MulExpr>),
+    AddExpr(Box<AddExpr>, BinaryOpLevel2, Box<MulExpr>),
 }
 
 #[derive(Debug)]
@@ -80,7 +126,7 @@ impl GenerateIR for CompUnit {
 }
 
 fn add_instr(func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, value: koopa::ir::Value) {
-    func_data.layout_mut().bb_mut(*basic_block).insts_mut().push_key_back(value);
+    let _ = func_data.layout_mut().bb_mut(*basic_block).insts_mut().push_key_back(value);
 }
 
 fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program) {
@@ -109,7 +155,41 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
 
 fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
     -> koopa::ir::Value {
-    generate_ir_unary_expr(&expr.unary_expr, func_data, basic_block)
+    generate_ir_add_expr(&expr.add_expr, func_data, basic_block)
+}
+
+fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match mul_expr {
+        MulExpr::UnaryExpr(unary_expr) => {
+            generate_ir_unary_expr(unary_expr, func_data, basic_block)
+        }
+        MulExpr::MulExpr(mul_expr,binary_op , unary_expr ) => {
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block);
+            let left_value = generate_ir_mul_expr(mul_expr, func_data, basic_block);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(binary_op.get_koopa_op_type(), left_value, right_value);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
+}
+
+fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+    -> koopa::ir::Value {
+    match add_expr {
+        AddExpr::MulExpr(mul_expr) => {
+            generate_ir_mul_expr(mul_expr, func_data, basic_block)
+        }
+        AddExpr::AddExpr(add_expr, binary_op, mul_expr) => {
+            let right_value = generate_ir_mul_expr(mul_expr, func_data, basic_block);
+            let left_value = generate_ir_add_expr(add_expr, func_data, basic_block);
+            let op_value = func_data.dfg_mut().new_value(). 
+                binary(binary_op.get_koopa_op_type(), left_value, right_value);
+            add_instr(func_data, basic_block, op_value);
+            op_value
+        }
+    }
 }
 
 fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)

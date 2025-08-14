@@ -23,8 +23,12 @@ impl RiscvInstr for RiscvRetInstr {
 }
 
 pub enum RiscvOpType {
+    Add,
+    Div,
     LoadImm,
+    Mod,
     Move,
+    Mul,
     Seqz,
     Sub,
     Xor,
@@ -33,11 +37,15 @@ pub enum RiscvOpType {
 impl fmt::Display for RiscvOpType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            RiscvOpType::Add => write!(f, "add"),
+            RiscvOpType::Div => write!(f, "div"),
             RiscvOpType::LoadImm => write!(f, "li"),
+            RiscvOpType::Mod => write!(f, "rem"),
             RiscvOpType::Move => write!(f, "mv"),
-            RiscvOpType::Xor => write!(f, "xor"),
+            RiscvOpType::Mul => write!(f, "mul"),
             RiscvOpType::Seqz => write!(f, "seqz"),
             RiscvOpType::Sub => write!(f, "sub"),
+            RiscvOpType::Xor => write!(f, "xor"),
         }
     }
 }

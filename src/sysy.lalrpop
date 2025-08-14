@@ -23,7 +23,7 @@ Block: Block = "{" <stmt: Stmt> "}" => Block { <> };
 
 Stmt: Stmt = "return" <expr: Expr> ";" => Stmt { <> };
 
-Expr : Box<Expr> = <unary_expr: UnaryExpr> => Box::new(Expr { <> });
+Expr : Box<Expr> = <add_expr: AddExpr> => Box::new(Expr { <> });
 
 PrimaryExpr : Box<PrimaryExpr> = {
   "(" <expr: Expr> ")" =>  Box::new(PrimaryExpr::Expr(<>)),
@@ -35,10 +35,31 @@ UnaryExpr : Box<UnaryExpr> = {
   <unary_op: UnaryOp> <unary_expr: UnaryExpr> => Box::new(UnaryExpr::UnaryExpr(<>)),
 }
 
+MulExpr : Box<MulExpr> = {
+  <unary_expr: UnaryExpr> => Box::new(MulExpr::UnaryExpr(<>)),
+  <mul_expr: MulExpr> <mul_op: BinaryOpLevel1> <unary_expr: UnaryExpr> => Box::new(MulExpr::MulExpr(<>)),
+}
+
+AddExpr : Box<AddExpr> = {
+  <mul_expr: MulExpr> => Box::new(AddExpr::MulExpr(<>)),
+  <add_expr: AddExpr> <add_op: BinaryOpLevel2> <mul_expr: MulExpr> => Box::new(AddExpr::AddExpr(<>)),
+}
+
 UnaryOp: UnaryOp = {
   "+" => UnaryOp::Plus,
   "-" => UnaryOp::Minus,
   "!" => UnaryOp::Not,
+}
+
+BinaryOpLevel1: BinaryOpLevel1 = {
+  "*" => BinaryOpLevel1::Mul,
+  "/" => BinaryOpLevel1::Div,
+  "%" => BinaryOpLevel1::Mod,
+}
+
+BinaryOpLevel2: BinaryOpLevel2 = {
+  "+" => BinaryOpLevel2::Add,
+  "-" => BinaryOpLevel2::Sub,
 }
 
 Number: i32 = <num: IntConst> => <>;
