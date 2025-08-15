@@ -19,7 +19,38 @@ FuncDef: FuncDef = {
 
 FuncType: FuncType = "int" => FuncType::Int;
 
-Block: Block = "{" <stmt: Stmt> "}" => Block { <> };
+Block: Block = "{" <block_items: BlockItem*> "}" => Block { <> };
+
+BlockItem: BlockItem = {
+  <decl: Decl> => BlockItem::Decl(<>),
+  <stmt: Stmt> => BlockItem::Stmt(<>),
+}
+
+Decl: Decl = {
+  <const_decl: ConstDecl> => Decl { <> },
+}
+
+ConstDecl: ConstDecl = {
+  "const" <base_type: BType> <first: ConstDef> <rest: ("," ConstDef)*> ";" => {
+    let mut const_defs = vec![first];
+    for (_, const_def) in rest {
+      const_defs.push(const_def);
+    }
+    ConstDecl {base_type, const_defs }
+  },
+}
+
+ConstDef : ConstDef = {
+  <ident: Ident> "=" <const_init_val: ConstInitVal> => ConstDef { <> },
+}
+
+ConstInitVal : ConstInitVal = {
+  <const_expr : ConstExpr> => ConstInitVal { <> },
+}
+
+ConstExpr : Box<ConstExpr> = {
+  <expr: Expr> => Box::new(ConstExpr{<>}),
+}
 
 Stmt: Stmt = "return" <expr: Expr> ";" => Stmt { <> };
 
@@ -28,6 +59,11 @@ Expr : Box<Expr> = <l_or_expr: LOrExpr> => Box::new(Expr { <> });
 PrimaryExpr : Box<PrimaryExpr> = {
   "(" <expr: Expr> ")" =>  Box::new(PrimaryExpr::Expr(<>)),
   <num: Number> => Box::new(PrimaryExpr::Num(<>)),
+  <l_val: LVal> => Box::new(PrimaryExpr::LVal(<>)),
+}
+
+LVal : LVal = {
+  <ident: Ident> => LVal { <> },
 }
 
 UnaryExpr : Box<UnaryExpr> = {
@@ -92,6 +128,10 @@ RelOp: RelOp = {
 EqOp: EqOp = {
   "==" => EqOp::Eq,
   "!=" => EqOp::Neq,
+}
+
+BType: BType = {
+  "int" => BType::Int,
 }
 
 Number: i32 = <num: IntConst> => <>;

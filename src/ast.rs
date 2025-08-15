@@ -1,4 +1,5 @@
 use koopa::ir::{builder::{BasicBlockBuilder, LocalInstBuilder, ValueBuilder}, FunctionData, Type};
+use std::collections::HashMap;
 
 #[derive(Debug)]
 pub struct CompUnit {
@@ -30,7 +31,45 @@ impl FuncType {
 
 #[derive(Debug)]
 pub struct Block {
-    pub stmt: Stmt,
+    pub block_items: Vec<BlockItem>,
+}
+
+#[derive(Debug)]
+pub enum BlockItem {
+    Decl(Decl),
+    Stmt(Stmt),
+}
+
+#[derive(Debug)]
+pub struct Decl {
+    pub const_decl: ConstDecl,
+}
+
+#[derive(Debug)]
+pub struct ConstDecl {
+    pub base_type: BType,
+    pub const_defs: Vec<ConstDef>,
+}
+
+#[derive(Debug)]
+pub enum BType {
+    Int,
+}
+
+#[derive(Debug)]
+pub struct ConstDef {
+    pub ident: String,
+    pub const_init_val: ConstInitVal,
+}
+
+#[derive(Debug)]
+pub struct ConstInitVal {
+    pub const_expr: Box<ConstExpr>,
+}
+
+#[derive(Debug)]
+pub struct ConstExpr {
+    pub expr: Box<Expr>,
 }
 
 #[derive(Debug)]
@@ -44,9 +83,15 @@ pub struct Expr {
 }
 
 #[derive(Debug)]
+pub struct LVal {
+    pub ident: String,
+}
+
+#[derive(Debug)]
 pub enum PrimaryExpr {
     Expr(Box<Expr>),
     Num(i32),
+    LVal(LVal),
 }
 
 #[derive(Debug, PartialEq)]
@@ -177,10 +222,43 @@ pub trait GenerateIR {
     fn generate_ir(&self) -> koopa::ir::Program;
 }
 
+struct AstVisitor {
+    pub var_table: HashMap<String, VarTableItem>,
+}
+
+impl AstVisitor { 
+    fn new() -> Self {
+        AstVisitor {
+            var_table: HashMap::new(),
+        }
+    }
+
+    fn get_var_value(&self, ident: &str) -> Option<i32> {
+        match self.var_table.get(ident) {
+            Some(VarTableItem { value_type, num }) => Some(*num),
+            _ => None
+        }
+    }
+
+    fn add_var_value(&mut self, ident: &str, value: i32, value_type: VType) {
+        self.var_table.insert(ident.to_string(), VarTableItem { value_type, num: value });
+    }
+}
+
+struct VarTableItem {
+    pub value_type: VType,
+    pub num: i32,
+}
+
+enum VType {
+    ConstVal,
+}
+
 impl GenerateIR for CompUnit {
     fn generate_ir(&self) -> koopa::ir::Program {
         let mut program = koopa::ir::Program::new();
-        generate_ir_func_def(&self.func_def, &mut program);
+        let mut visitor = AstVisitor::new();
+        generate_ir_func_def(&self.func_def, &mut program, &mut visitor);
         program
     }
 }
@@ -189,44 +267,70 @@ fn add_instr(func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlo
     let _ = func_data.layout_mut().bb_mut(*basic_block).insts_mut().push_key_back(value);
 }
 
-fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program) {
+fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, visitor: &mut AstVisitor) {
     let func = program.new_func(FunctionData::new(
         format!("@{}", func_def.ident),
         vec![],
         func_def.func_type.get_koopa_type()));
     let mut func_data = program.func_mut(func);
-    generate_ir_block(&func_def.block, &mut func_data);
+    generate_ir_block(&func_def.block, &mut func_data, visitor);
 }
 
-fn generate_ir_block(block: &Block, func_data: &mut FunctionData) -> koopa::ir::BasicBlock {
+fn generate_ir_block(block: &Block, func_data: &mut FunctionData, visitor: &mut AstVisitor) 
+    -> koopa::ir::BasicBlock {
     let mut entry = func_data.dfg_mut().new_bb().basic_block(Some("%entry".into()));
     let _ = func_data.layout_mut().bbs_mut().push_key_back(entry);
-    generate_ir_stmt(&block.stmt, func_data,  &mut entry);
+    for block_item in &block.block_items {
+        match block_item {
+            BlockItem::Decl(decl) => {
+                generate_ir_decl(decl, func_data, &mut entry, visitor);
+            }
+            BlockItem::Stmt(stmt) => {
+                generate_ir_stmt(stmt, func_data, &mut entry, visitor);
+            }
+        }
+    }
     entry
 }
 
-fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
+fn generate_ir_decl(decl: &Decl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    generate_ir_const_decl(&decl.const_decl, func_data, basic_block, visitor)
+}
+
+fn generate_ir_const_decl(const_decl: &ConstDecl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    for const_def in &const_decl.const_defs {
+        generate_ir_const_def(const_def, func_data, basic_block, visitor);
+    }
+}
+
+fn generate_ir_const_def(const_def: &ConstDef, _func_data: &mut FunctionData, _basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    let const_var_name = const_def.ident.clone();
+    let const_var_value = const_def.const_init_val.const_expr.compute_expr_val(visitor);
+    visitor.add_var_value(&const_var_name, const_var_value, VType::ConstVal);
+}
+
+fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) 
     -> koopa::ir::Value {
-    let ans = generate_ir_expr(&stmt.expr, func_data, basic_block);
+    let ans = generate_ir_expr(&stmt.expr, func_data, basic_block, visitor);
     let ret = func_data.dfg_mut().new_value().ret(Some(ans));
     add_instr(func_data, basic_block, ret);
     ret
 }
 
-fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock) 
+fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) 
     -> koopa::ir::Value {
-    generate_ir_lor_expr(&expr.l_or_expr, func_data, basic_block)
+    generate_ir_lor_expr(&expr.l_or_expr, func_data, basic_block, visitor)
 }
 
-fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match mul_expr {
         MulExpr::UnaryExpr(unary_expr) => {
-            generate_ir_unary_expr(unary_expr, func_data, basic_block)
+            generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor)
         }
         MulExpr::MulExpr(mul_expr,binary_op , unary_expr ) => {
-            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block);
-            let left_value = generate_ir_mul_expr(mul_expr, func_data, basic_block);
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor);
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(binary_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
@@ -235,15 +339,16 @@ fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_
     }
 }
 
-fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, 
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match add_expr {
         AddExpr::MulExpr(mul_expr) => {
-            generate_ir_mul_expr(mul_expr, func_data, basic_block)
+            generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor)
         }
         AddExpr::AddExpr(add_expr, binary_op, mul_expr) => {
-            let right_value = generate_ir_mul_expr(mul_expr, func_data, basic_block);
-            let left_value = generate_ir_add_expr(add_expr, func_data, basic_block);
+            let right_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor);
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(binary_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
@@ -252,15 +357,16 @@ fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, basic_
     }
 }
 
-fn generate_ir_rel_expr(rel_expr: &RelExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_rel_expr(rel_expr: &RelExpr, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match rel_expr {
         RelExpr::AddExpr(add_expr) => {
-            generate_ir_add_expr(add_expr, func_data, basic_block)
+            generate_ir_add_expr(add_expr, func_data, basic_block, visitor)
         }
         RelExpr::RelExpr(rel_expr, rel_op, add_expr) => {
-            let right_value = generate_ir_add_expr(add_expr, func_data, basic_block);
-            let left_value = generate_ir_rel_expr(rel_expr, func_data, basic_block);
+            let right_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor);
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(rel_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
@@ -269,15 +375,16 @@ fn generate_ir_rel_expr(rel_expr: &RelExpr, func_data: &mut FunctionData, basic_
     }
 }
 
-fn generate_ir_eq_expr(eq_expr: &EqExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_eq_expr(eq_expr: &EqExpr, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match eq_expr {
         EqExpr::RelExpr(rel_expr) => {
-            generate_ir_rel_expr(rel_expr, func_data, basic_block)
+            generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor)
         }
         EqExpr::EqExpr(eq_expr, eq_op, rel_expr) => {
-            let right_value = generate_ir_rel_expr(rel_expr, func_data, basic_block);
-            let left_value = generate_ir_eq_expr(eq_expr, func_data, basic_block);
+            let right_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor);
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(eq_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
@@ -286,19 +393,20 @@ fn generate_ir_eq_expr(eq_expr: &EqExpr, func_data: &mut FunctionData, basic_blo
     }
 }
 
-fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match land_expr {
         LAndExpr::EqExpr(eq_expr) => {
-            generate_ir_eq_expr(eq_expr, func_data, basic_block)
+            generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor)
         }
         LAndExpr::LAndExpr(land_expr, eq_expr) => {
             let zero = func_data.dfg_mut().new_value().integer(0);
-            let right_value = generate_ir_eq_expr(eq_expr, func_data, basic_block);
+            let right_value = generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor);
             let right_logit = func_data.dfg_mut().new_value().
                 binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
             add_instr(func_data, basic_block, right_logit);
-            let left_value = generate_ir_land_expr(land_expr, func_data, basic_block);
+            let left_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor);
             let left_logit = func_data.dfg_mut().new_value().
                 binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
             add_instr(func_data, basic_block, left_logit);
@@ -310,19 +418,20 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData, bas
     }
 }
 
-fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData, 
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match lor_expr {
         LOrExpr::LAndExpr(land_expr) => {
-            generate_ir_land_expr(land_expr, func_data, basic_block)
+            generate_ir_land_expr(land_expr, func_data, basic_block, visitor)
         }
         LOrExpr::LOrExpr(lor_expr, land_expr) => {
             let zero = func_data.dfg_mut().new_value().integer(0);
-            let right_value = generate_ir_land_expr(land_expr, func_data, basic_block);
+            let right_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor);
             let right_logit = func_data.dfg_mut().new_value().
                 binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
             add_instr(func_data, basic_block, right_logit);
-            let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block);
+            let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block, visitor);
             let left_logit = func_data.dfg_mut().new_value().
                 binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
             add_instr(func_data, basic_block, left_logit);
@@ -334,14 +443,15 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData, basic_
     }
 }
 
-fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match unary_expr {
         UnaryExpr::PrimaryExpr(primary_expr) => {
-            generate_ir_primary_expr(primary_expr, func_data, basic_block)
+            generate_ir_primary_expr(primary_expr, func_data, basic_block, visitor)
         }
         UnaryExpr::UnaryExpr(unary_op, unary_expr) => {
-            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block);
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor);
             let zero = func_data.dfg_mut().new_value().integer(0);
             let op_value = match unary_op {
                 UnaryOp::Plus => right_value,
@@ -358,14 +468,174 @@ fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData, 
     }
 }
 
-fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock)
+fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
     -> koopa::ir::Value {
     match primary_expr { 
         PrimaryExpr::Expr(expr) => {
-            generate_ir_expr(expr, func_data, basic_block)
+            generate_ir_expr(expr, func_data, basic_block, visitor)
         }
         PrimaryExpr::Num(num) => {
             func_data.dfg_mut().new_value().integer(*num)
+        }
+        PrimaryExpr::LVal(l_val) => {
+            let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
+            func_data.dfg_mut().new_value().integer(l_val_value)
+        }
+    }
+}
+
+trait ComputeExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32;
+}
+
+impl ComputeExpr for ConstExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        self.expr.compute_expr_val(visitor)
+    }
+}
+
+impl ComputeExpr for Expr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        self.l_or_expr.compute_expr_val(visitor)
+    }
+}
+
+impl ComputeExpr for LOrExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            LOrExpr::LAndExpr(land_expr) => {
+                land_expr.compute_expr_val(visitor)
+            }
+            LOrExpr::LOrExpr(lor_expr, land_expr) => {
+                let left_value = lor_expr.compute_expr_val(visitor);
+                let right_value = land_expr.compute_expr_val(visitor);
+                (left_value !=0 || right_value !=0) as i32
+            }
+        }
+    }
+}
+
+impl ComputeExpr for LAndExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            LAndExpr::EqExpr(eq_expr) => {
+                eq_expr.compute_expr_val(visitor)
+            }
+            LAndExpr::LAndExpr(land_expr, eq_expr) => {
+                let left_value = land_expr.compute_expr_val(visitor);
+                let right_value = eq_expr.compute_expr_val(visitor);
+                (left_value !=0 && right_value !=0) as i32
+            }
+        }
+    }
+}
+
+impl ComputeExpr for EqExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            EqExpr::RelExpr(rel_expr) => {
+                rel_expr.compute_expr_val(visitor)
+            }
+            EqExpr::EqExpr(eq_expr, eq_op, rel_expr) => {
+                let left_value = eq_expr.compute_expr_val(visitor);
+                let right_value = rel_expr.compute_expr_val(visitor);
+                match eq_op {
+                    EqOp::Eq => (left_value == right_value) as i32,
+                    EqOp::Neq => (left_value != right_value) as i32,
+                }
+            }
+        }
+    }
+}
+
+impl ComputeExpr for RelExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            RelExpr::AddExpr(add_expr) => {
+                add_expr.compute_expr_val(visitor)
+            }
+            RelExpr::RelExpr(rel_expr, rel_op, add_expr) => {
+                let left_value = rel_expr.compute_expr_val(visitor);
+                let right_value = add_expr.compute_expr_val(visitor);
+                match rel_op {
+                    RelOp::Less => (left_value < right_value) as i32,
+                    RelOp::Leq => (left_value <= right_value) as i32,
+                    RelOp::Greater => (left_value > right_value) as i32,
+                    RelOp::Geq => (left_value >= right_value) as i32,
+                }
+            }
+        }
+    }
+}
+
+impl ComputeExpr for AddExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            AddExpr::MulExpr(mul_expr) => {
+                mul_expr.compute_expr_val(visitor)
+            }
+            AddExpr::AddExpr(add_expr, binary_op, mul_expr) => {
+                let left_value = add_expr.compute_expr_val(visitor);
+                let right_value = mul_expr.compute_expr_val(visitor);
+                match binary_op {
+                    BinaryOpLevel2::Add => left_value + right_value,
+                    BinaryOpLevel2::Sub => left_value - right_value,
+                }
+            }
+        }
+    }
+}
+
+impl ComputeExpr for MulExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            MulExpr::UnaryExpr(unary_expr) => {
+                unary_expr.compute_expr_val(visitor)
+            }
+            MulExpr::MulExpr(mul_expr, binary_op, unary_expr) => {
+                let left_value = mul_expr.compute_expr_val(visitor);
+                let right_value = unary_expr.compute_expr_val(visitor);
+                match binary_op {
+                    BinaryOpLevel1::Mul => left_value * right_value,
+                    BinaryOpLevel1::Div => left_value / right_value,
+                    BinaryOpLevel1::Mod => left_value % right_value,
+                }
+            }
+        }
+    }
+}
+
+impl ComputeExpr for UnaryExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            UnaryExpr::PrimaryExpr(primary_expr) => {
+                primary_expr.compute_expr_val(visitor)
+            }
+            UnaryExpr::UnaryExpr(unary_op, unary_expr) => {
+                let value = unary_expr.compute_expr_val(visitor);
+                match unary_op {
+                    UnaryOp::Plus => value,
+                    UnaryOp::Minus => -value,
+                    UnaryOp::Not => !value,
+                }
+            }
+        }
+    }
+}
+
+impl ComputeExpr for PrimaryExpr {
+    fn compute_expr_val(&self, visitor: &AstVisitor) -> i32 {
+        match self {
+            PrimaryExpr::Expr(expr) => {
+                expr.compute_expr_val(visitor)
+            }
+            PrimaryExpr::Num(num) => {
+                *num
+            }
+            PrimaryExpr::LVal(l_val) => {
+                visitor.get_var_value(&l_val.ident).unwrap()
+            }
         }
     }
 }
