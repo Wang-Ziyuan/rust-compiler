@@ -27,7 +27,8 @@ BlockItem: BlockItem = {
 }
 
 Decl: Decl = {
-  <const_decl: ConstDecl> => Decl { <> },
+  <const_decl: ConstDecl> => Decl::ConstDecl(<>),
+  <var_decl: VarDecl> => Decl::VarDecl(<>),
 }
 
 ConstDecl: ConstDecl = {
@@ -52,7 +53,27 @@ ConstExpr : Box<ConstExpr> = {
   <expr: Expr> => Box::new(ConstExpr{<>}),
 }
 
-Stmt: Stmt = "return" <expr: Expr> ";" => Stmt { <> };
+VarDecl : VarDecl = {
+  <base_type: BType> <first: VarDef> <rest: ("," VarDef)*> ";" => {
+    let mut var_defs = vec![first];
+    for (_, var_def) in rest {
+      var_defs.push(var_def);
+    }
+    VarDecl {base_type, var_defs }
+  }
+}
+
+VarDef : VarDef = {
+  <ident: Ident> => VarDef::Ident(<>),
+  <ident: Ident> "=" <init_val:InitVal> => VarDef::IdentWithInit(<>),
+}
+
+InitVal : InitVal = <expr: Expr> => InitVal { <> };
+
+Stmt: Stmt = {
+  "return" <expr: Expr> ";" => Stmt::ReturnStmt(<>),
+  <l_val: LVal> "=" <expr: Expr> ";" => Stmt::AssignStmt(<>),
+}
 
 Expr : Box<Expr> = <l_or_expr: LOrExpr> => Box::new(Expr { <> });
 

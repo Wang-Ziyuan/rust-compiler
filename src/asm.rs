@@ -1,11 +1,24 @@
 use crate::riscv_instr::*;
 use koopa::ir::ValueKind;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub struct AsmVisitor {
     pub instrs: Vec<Box<dyn RiscvInstr>>,
     pub reg_usage: HashMap<RiscvReg, Option<koopa::ir::Value>>,
+    pub value_location: HashMap<koopa::ir::Value, ValueLocation>,
+    pub stack_top: i32,
+    pub stack_size: i32,
+    pub cycle_id: u32,
 }
+
+pub struct ValueLocation {
+    pub reg : Option<RiscvReg>,
+    pub stack_offset: Option<i32>,
+}
+
+const IMM_LOWER_BOUND: i32 = -2048;
+const IMM_UPPER_BOUND: i32 = 2047;
 
 impl AsmVisitor { 
     pub fn new() -> Self {
@@ -16,6 +29,127 @@ impl AsmVisitor {
         Self { 
            instrs: vec![],
            reg_usage,
+           value_location: HashMap::new(),
+           stack_top: 0,
+           stack_size: 0,
+           cycle_id: 0,
+        }
+    }
+
+    fn load_stack_value_to_reg(&mut self, offset: i32, reg: RiscvReg) {
+        if IMM_LOWER_BOUND <= offset && offset <= IMM_UPPER_BOUND {
+            self.add_instr(Box::new(RiscvLoadStoreInstr {
+                op_type: RiscvOpType::LoadWord,
+                rd: reg, 
+                rs: RiscvReg::SP,
+                imm: offset,
+            }));
+        } else {
+            self.add_instr(Box::new(RiscvOpRegImmInstr{
+                op_type: RiscvOpType::LoadImm,
+                reg: RiscvReg::T0,
+                imm: offset,
+            }));
+            self.add_instr(Box::new(RiscvOpRegRegRegInstr{
+                op_type: RiscvOpType::Add,
+                rd: RiscvReg::T0,
+                rs1: RiscvReg::T0,
+                rs2: RiscvReg::SP,
+            }));
+            self.add_instr(Box::new(RiscvLoadStoreInstr{
+                op_type: RiscvOpType::LoadWord,
+                rd: reg, 
+                rs: RiscvReg::T0,
+                imm: 0,
+            }));
+        }
+    }
+
+    fn store_reg_to_stack(&mut self, reg: RiscvReg, offset: i32) {
+        if IMM_LOWER_BOUND <= offset && offset <= IMM_UPPER_BOUND {
+            self.add_instr(Box::new(RiscvLoadStoreInstr{
+                op_type: RiscvOpType::StoreWord,
+                rd: reg, 
+                rs: RiscvReg::SP,
+                imm: offset,
+            }));
+        } else {
+            self.add_instr(Box::new(RiscvOpRegImmInstr{
+                op_type: RiscvOpType::LoadImm,
+                reg: RiscvReg::T0,
+                imm: offset,
+            }));
+            self.add_instr(Box::new(RiscvOpRegRegRegInstr{
+                op_type: RiscvOpType::Add,
+                rd: RiscvReg::T0,
+                rs1: RiscvReg::T0,
+                rs2: RiscvReg::SP,
+            }));
+            self.add_instr(Box::new(RiscvLoadStoreInstr{
+                op_type: RiscvOpType::StoreWord,
+                rd: reg, 
+                rs: RiscvReg::T0,
+                imm: 0,
+            }));
+        }
+    }
+
+    fn set_sp_offset(&mut self, offset: i32) { 
+        if IMM_LOWER_BOUND <= offset && offset <= IMM_UPPER_BOUND {
+            self.add_instr(Box::new(RiscvOpRegRegImmInstr{
+                op_type: RiscvOpType::Addi,
+                rd: RiscvReg::SP,
+                rs: RiscvReg::SP,
+                imm: offset,
+            }));
+        } else {
+            self.add_instr(Box::new(RiscvOpRegImmInstr{
+                op_type: RiscvOpType::LoadImm,
+                reg: RiscvReg::T0,
+                imm: offset,
+            })); 
+            self.add_instr(Box::new(RiscvOpRegRegRegInstr{
+                op_type: RiscvOpType::Add,
+                rd: RiscvReg::SP,
+                rs1: RiscvReg::SP,
+                rs2: RiscvReg::T0,
+            }));
+        }
+    }
+
+    fn spill_reg(&mut self, reg: RiscvReg) {
+        if let Some(value) = self.reg_usage.get_mut(&reg).unwrap() {
+            if let Some(location) = self.value_location.get_mut(value) {
+                if let Some(stack_offset) = location.stack_offset {
+                    self.store_reg_to_stack(reg.clone(), stack_offset);
+                } else {
+                    location.stack_offset = Some(self.stack_top);
+                    self.store_reg_to_stack(reg.clone(), self.stack_top);
+                    self.stack_top += 4;
+                }
+                self.free_a_reg(reg);
+            }
+        }
+    }
+
+    fn load_value_to_reg(&mut self, value: koopa::ir::Value, reg: RiscvReg) {
+        if let Some(location) = self.value_location.get_mut(&value) {
+            if let Some(exist_reg) = &location.reg {
+                if *exist_reg == reg {
+                    return;
+                } else {
+                    let exist_reg_clone = exist_reg.clone();
+                    self.add_instr(Box::new(RiscvOpRegRegInstr{
+                        op_type: RiscvOpType::Move,
+                        reg1: reg.clone(),
+                        reg2: exist_reg_clone,
+                    }));
+                }
+            } else {
+                let stack_offset = location.stack_offset.unwrap();
+                self.load_stack_value_to_reg(stack_offset, reg.clone());
+            }
+            self.put_a_result(value, reg.clone());
         }
     }
 
@@ -23,24 +157,53 @@ impl AsmVisitor {
         self.instrs.push(instr);
     }
 
-    fn get_a_free_reg(&mut self) -> RiscvReg {
+    fn get_a_free_reg(&mut self, frozen_regs: HashSet<RiscvReg>) -> RiscvReg {
         for (reg, used) in self.reg_usage.iter_mut() {
             if used.is_none() {
                 return reg.clone();
             }
         }
-        RiscvReg::A0
+        let mut choose_reg = RiscvReg::get_reg_with_idx(self.cycle_id);
+        while frozen_regs.contains(&choose_reg) {
+            self.cycle_id = (self.cycle_id + 1) % self.reg_usage.len() as u32;
+            choose_reg = RiscvReg::get_reg_with_idx(self.cycle_id);
+        }
+        self.cycle_id = (self.cycle_id + 1) % self.reg_usage.len() as u32;
+        self.spill_reg(choose_reg.clone());
+        choose_reg
+    }
+
+    fn free_a_reg(&mut self, reg: RiscvReg) { 
+        if let Some(old_value) = self.reg_usage.get(&reg).unwrap() {
+            if let Some(location) = self.value_location.get_mut(old_value) {
+                location.reg = None;
+            }
+        }
+        self.reg_usage.insert(reg.clone(), None);
     }
 
     fn put_a_result(&mut self, value: koopa::ir::Value, reg: RiscvReg) {
-        self.reg_usage.insert(reg, Some(value));
+        self.reg_usage.insert(reg.clone(), Some(value));
+        if let Some(location) = self.value_location.get_mut(&value) {
+            location.reg = Some(reg.clone());
+        } else {
+            self.value_location.insert(value, ValueLocation {
+                reg: Some(reg.clone()),
+                stack_offset: None,
+            });
+        }
     }
 
     fn get_a_result(&mut self, value: koopa::ir::Value) -> Option<RiscvReg> {
-        for (reg, used) in self.reg_usage.iter_mut() {
-            if used.as_ref() == Some(&value) {
+        if let Some(location) = self.value_location.get(&value) {
+            if let Some(reg) = &location.reg {
                 return Some(reg.clone());
             }
+            let choose_reg = RiscvReg::get_reg_with_idx(self.cycle_id);
+            self.cycle_id = (self.cycle_id + 1) % self.reg_usage.len() as u32;
+            self.spill_reg(choose_reg.clone());
+            self.load_value_to_reg(value, choose_reg.clone());
+            return Some(choose_reg.clone());
         }
         None
     }
@@ -72,8 +235,24 @@ impl GenerateAsm for koopa::ir::Program {
 impl GenerateAsm for koopa::ir::FunctionData {
     fn generate_asm(&self, visitor: &mut AsmVisitor) {
         visitor.add_instr(Box::new(RiscvTagInstr {tag: format!("{}:",String::from(&self.name()[1..]))}));
+        // function prologue
         for (&_bb, node) in self.layout().bbs() {
-
+            for &inst in node.insts().keys() {
+                let value_data = self.dfg().value(inst);
+                if value_data.ty().is_unit() {
+                    continue;
+                } else {
+                    visitor.stack_size += 4;
+                }
+            }
+        }
+        if visitor.stack_size % 16 != 0 {
+            visitor.stack_size += 16 - visitor.stack_size % 16;
+        }
+        if visitor.stack_size > 0 {
+            visitor.set_sp_offset(-visitor.stack_size);
+        }
+        for (&_bb, node) in self.layout().bbs() {
             for &inst in node.insts().keys() {
                 generate_asm(inst, visitor, self);
             }
@@ -107,7 +286,7 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
             if int.value() == 0 {
                 return Some(RiscvReg::X0);
             }
-            let result_reg = visitor.get_a_free_reg();
+            let result_reg = visitor.get_a_free_reg(HashSet::new());
             visitor.add_instr(Box::new(RiscvOpRegImmInstr{
                 op_type: RiscvOpType::LoadImm,
                 reg: result_reg.clone(),
@@ -127,8 +306,38 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                     }));
                 }
             }
+            if visitor.stack_size > 0 {
+                visitor.set_sp_offset(visitor.stack_size);
+            }
             visitor.add_instr(Box::new(RiscvRetInstr{}));
             None
+        }
+        ValueKind::Alloc(_alloc) => {
+            let init_reg = visitor.get_a_free_reg(HashSet::new());
+            visitor.put_a_result(inst, init_reg);
+            None
+        }
+        ValueKind::Load(load) => {
+            let source_reg = generate_asm(load.src(), visitor, func_data).unwrap();
+            let dest_reg = visitor.get_a_free_reg(vec![source_reg.clone()].into_iter().collect());
+            visitor.add_instr(Box::new(RiscvOpRegRegInstr{
+                op_type: RiscvOpType::Move,
+                reg1: dest_reg.clone(),
+                reg2: source_reg.clone(),
+            }));
+            visitor.put_a_result(inst, dest_reg.clone());
+            Some(dest_reg)
+        }
+        ValueKind::Store(store) => {
+            let source_reg = generate_asm(store.value(), visitor, func_data).unwrap();
+            let dest_reg = generate_asm(store.dest(), visitor, func_data).unwrap();
+            visitor.add_instr(Box::new(RiscvOpRegRegInstr{
+                op_type: RiscvOpType::Move,
+                reg1: dest_reg.clone(),
+                reg2: source_reg.clone(),
+            }));
+            visitor.put_a_result(inst, dest_reg.clone());
+            Some(dest_reg)
         }
         ValueKind::Binary(bin) => {
             match bin.op() {
@@ -136,7 +345,7 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 koopa::ir::BinaryOp::NotEq => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
-                    let result_reg = visitor.get_a_free_reg();
+                    let result_reg = visitor.get_a_free_reg(HashSet::from([left_reg.clone(), right_reg.clone()]));
                     visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
                         op_type: RiscvOpType::Xor,
                         rd: result_reg.clone(),
@@ -172,7 +381,7 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 koopa::ir::BinaryOp::Gt => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
-                    let result_reg = visitor.get_a_free_reg();
+                    let result_reg = visitor.get_a_free_reg(HashSet::from([left_reg.clone(), right_reg.clone()]));
                     visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
                         op_type: get_riscv_op_type(&bin.op()),
                         rd: result_reg.clone(),
@@ -186,7 +395,7 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 koopa::ir::BinaryOp::Ge => {
                     let left_reg = generate_asm(bin.lhs(), visitor, func_data).unwrap();
                     let right_reg = generate_asm(bin.rhs(), visitor, func_data).unwrap();
-                    let result_reg = visitor.get_a_free_reg();
+                    let result_reg = visitor.get_a_free_reg(HashSet::from([left_reg.clone(), right_reg.clone()]));
                     visitor.add_instr(Box::new(RiscvOpRegRegRegInstr{
                         op_type: if bin.op() == koopa::ir::BinaryOp::Le {
                             RiscvOpType::Sgt
