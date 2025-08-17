@@ -102,6 +102,9 @@ pub struct InitVal {
 pub enum Stmt {
     ReturnStmt(Box<Expr>),
     AssignStmt(LVal, Box<Expr>),
+    BlockStmt(Box<Block>),
+    ExprStmt(Box<Expr>),
+    EmptyStmt,
 }
 
 #[derive(Debug)]
@@ -250,48 +253,96 @@ pub trait GenerateIR {
 }
 
 struct AstVisitor {
-    pub var_table: HashMap<String, VarTableItem>,
-    pub variable_koopa_table: HashMap<String, koopa::ir::Value>,
+    pub var_table: Vec<HashMap<String, VarTableItem>>,
+    pub variable_koopa_table: Vec<HashMap<String, koopa::ir::Value>>,
+    pub table_index: usize,
+    pub basic_block_cnt: u32,
 }
 
 impl AstVisitor { 
     fn new() -> Self {
         AstVisitor {
-            var_table: HashMap::new(),
-            variable_koopa_table: HashMap::new(),
+            var_table: Vec::new(),
+            variable_koopa_table: Vec::new(),
+            table_index: 0,
+            basic_block_cnt: 0,
         }
+    }
+
+    fn get_basic_block_name(&mut self) -> String {
+        self.basic_block_cnt += 1;
+        if self.basic_block_cnt == 1 {
+            "%entry".to_string()
+        } else {
+            format!("%bb.{}", self.basic_block_cnt)
+        }
+    }
+
+    fn enter_block(&mut self) {
+        self.table_index += 1;
+        self.var_table.push(HashMap::new());
+        self.variable_koopa_table.push(HashMap::new());
+    }
+
+    fn exit_block(&mut self) {
+        self.table_index -= 1;
+        self.var_table.pop();
+        self.variable_koopa_table.pop();
     }
 
     fn get_var_type(&self, ident: &str) -> Option<VType> {
-        match self.var_table.get(ident) {
-            Some(VarTableItem { value_type,.. }) => Some(value_type.clone()),
-            _ => None,
-        }
+        for var_table in self.var_table.iter().rev() {
+            match var_table.get(ident) {
+                Some(VarTableItem { value_type,.. }) => {
+                    return Some(value_type.clone());
+                }
+                _ => {},
+            }
+        }  
+        None
     }
 
     fn get_var_value(&self, ident: &str) -> Option<i32> {
-        match self.var_table.get(ident) {
-            Some(VarTableItem { value_type: VType::ConstVal, num }) => Some(*num),
-            Some(VarTableItem { value_type: VType::VarVal, num }) => Some(*num),
-            Some(VarTableItem { value_type: VType::VarValUninit,.. }) => None,
-            _ => None
+        for var_table in self.var_table.iter().rev() {
+            match var_table.get(ident) {
+                Some(VarTableItem { value_type: VType::ConstVal, num }) => {
+                    return Some(*num);
+                }
+                Some(VarTableItem { value_type: VType::VarVal, num }) => {
+                    return Some(*num);
+                }
+                Some(VarTableItem { value_type: VType::VarValUninit,.. }) => {
+                    return None;
+                }
+                _ => {},
+            }
+        }
+        None
+    }
+
+    fn add_var_value(&mut self, ident: &str, value: i32, value_type: VType, block_tag: Option<usize>) {
+        if let Some(block_index) = block_tag {
+            self.var_table[block_index].insert(ident.to_string(), VarTableItem { value_type, num: value });
+        } else {
+            self.var_table[self.table_index - 1].insert(ident.to_string(), VarTableItem { value_type, num: value });
         }
     }
 
-    fn add_var_value(&mut self, ident: &str, value: i32, value_type: VType) {
-        self.var_table.insert(ident.to_string(), VarTableItem { value_type, num: value });
-    }
-
     fn def_var(&mut self, ident: &str) {
-        self.add_var_value(ident, -1, VType::VarValUninit);
+        self.add_var_value(ident, -1, VType::VarValUninit, None);
     }
 
     fn combine_var_koopa_value(&mut self, ident:&str, koopa_value: koopa::ir::Value) {
-        self.variable_koopa_table.insert(ident.to_string(), koopa_value);
+        self.variable_koopa_table[self.table_index - 1].insert(ident.to_string(), koopa_value);
     }
 
-    fn get_var_koopa_value(&self, ident: &str) -> Option<koopa::ir::Value> {
-        self.variable_koopa_table.get(ident).cloned()
+    fn get_var_koopa_value(&self, ident: &str) -> Option<(koopa::ir::Value, usize)> {
+        for i in (0..self.table_index).rev() {
+            if let Some(v) = self.variable_koopa_table[i].get(ident) {
+                return Some((v.clone(), i));
+            }
+        }
+        None
     }
 }
 
@@ -326,24 +377,25 @@ fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, vi
         vec![],
         func_def.func_type.get_koopa_type()));
     let mut func_data = program.func_mut(func);
-    generate_ir_block(&func_def.block, &mut func_data, visitor);
+    let mut entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+    let _ = func_data.layout_mut().bbs_mut().push_key_back(entry);
+    generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
 }
 
-fn generate_ir_block(block: &Block, func_data: &mut FunctionData, visitor: &mut AstVisitor) 
-    -> koopa::ir::BasicBlock {
-    let mut entry = func_data.dfg_mut().new_bb().basic_block(Some("%entry".into()));
-    let _ = func_data.layout_mut().bbs_mut().push_key_back(entry);
+fn generate_ir_block(block: &Block, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    visitor.enter_block();
     for block_item in &block.block_items {
         match block_item {
             BlockItem::Decl(decl) => {
-                generate_ir_decl(decl, func_data, &mut entry, visitor);
+                generate_ir_decl(decl, func_data, basic_block, visitor);
             }
             BlockItem::Stmt(stmt) => {
-                generate_ir_stmt(stmt, func_data, &mut entry, visitor);
+                generate_ir_stmt(stmt, func_data, basic_block, visitor);
             }
         }
     }
-    entry
+    visitor.exit_block();
 }
 
 fn generate_ir_decl(decl: &Decl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
@@ -366,7 +418,7 @@ fn generate_ir_const_decl(const_decl: &ConstDecl, func_data: &mut FunctionData, 
 fn generate_ir_const_def(const_def: &ConstDef, _func_data: &mut FunctionData, _basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
     let const_var_name = const_def.ident.clone();
     let const_var_value = const_def.const_init_val.const_expr.compute_expr_val(visitor);
-    visitor.add_var_value(&const_var_name, const_var_value, VType::ConstVal);
+    visitor.add_var_value(&const_var_name, const_var_value, VType::ConstVal, None);
 }
 
 fn generate_ir_var_decl(var_decl: &VarDecl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
@@ -393,29 +445,37 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
             let init_num = init_val.expr.compute_expr_val(visitor);
             let store_value = func_data.dfg_mut().new_value().store(init_value, def_value);
             add_instr(func_data, basic_block, store_value);
-            visitor.add_var_value(ident, init_num, VType::VarVal);
+            visitor.add_var_value(ident, init_num, VType::VarVal, None);
             visitor.combine_var_koopa_value(ident, def_value);
         }
     }
 }
 
 fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) 
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match stmt {
         Stmt::ReturnStmt(expr) => {
             let ans = generate_ir_expr(expr, func_data, basic_block, visitor);
             let ret = func_data.dfg_mut().new_value().ret(Some(ans));
             add_instr(func_data, basic_block, ret);
-            ret
+            Some(ret)
         }
         Stmt::AssignStmt(lval, expr) => {
             let expr_num = expr.compute_expr_val(visitor);
             let expr_value = func_data.dfg_mut().new_value().integer(expr_num);
-            let lval_value = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
+            let (lval_value, block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
             let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
             add_instr(func_data, basic_block, assign);
-            visitor.add_var_value(lval.ident.as_str(), expr_num, VType::VarVal);
-            assign
+            visitor.add_var_value(lval.ident.as_str(), expr_num, VType::VarVal, Some(block_index));
+            Some(assign)
+        }
+        Stmt::EmptyStmt => { None }
+        Stmt::BlockStmt(block) => {
+            generate_ir_block(block, func_data, basic_block, visitor);
+            None
+        }
+        Stmt::ExprStmt(expr) => {
+            Some(generate_ir_expr(expr, func_data, basic_block, visitor))
         }
     }
    
@@ -589,7 +649,8 @@ fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut Function
                     func_data.dfg_mut().new_value().integer(l_val_value)
                 }
                 Some(VType::VarVal)  => {
-                    let load_value = func_data.dfg_mut().new_value().load(visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap());
+                    let (source_value, _) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+                    let load_value = func_data.dfg_mut().new_value().load(source_value);
                     add_instr(func_data, basic_block, load_value);
                     load_value
                 }

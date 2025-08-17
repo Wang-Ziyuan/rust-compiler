@@ -73,6 +73,9 @@ InitVal : InitVal = <expr: Expr> => InitVal { <> };
 Stmt: Stmt = {
   "return" <expr: Expr> ";" => Stmt::ReturnStmt(<>),
   <l_val: LVal> "=" <expr: Expr> ";" => Stmt::AssignStmt(<>),
+  ";" => Stmt::EmptyStmt,
+  <block: Block> => Stmt::BlockStmt(Box::new(<>)),
+  <expr: Expr> ";" => Stmt::ExprStmt(<>),
 }
 
 Expr : Box<Expr> = <l_or_expr: LOrExpr> => Box::new(Expr { <> });
