@@ -25,7 +25,7 @@ fn main() -> Result<()> {
   let ast = sysy::CompUnitParser::new().parse(&input).unwrap();
   let mut file = File::create(command_line_args.output_file).unwrap();
 
-  // println!("{:#?}", ast);
+  println!("{:#?}", ast);
   let program = ast.generate_ir(); 
   match command_line_args.mode {
     CompilerMode::Koopa => {

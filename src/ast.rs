@@ -602,18 +602,33 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
         }
         LAndExpr::LAndExpr(land_expr, eq_expr) => {
             let zero = func_data.dfg_mut().new_value().integer(0);
-            let right_value = generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor);
-            let right_logit = func_data.dfg_mut().new_value().
-                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
-            add_instr(func_data, basic_block, right_logit);
+            let result_value = func_data.dfg_mut().new_value().alloc(koopa::ir::Type::get_i32());
+            add_instr(func_data, basic_block, result_value);
+            let init_result_value = func_data.dfg_mut().new_value().store(zero, result_value);
+            add_instr(func_data, basic_block, init_result_value);
             let left_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor);
-            let left_logit = func_data.dfg_mut().new_value().
+            let left_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
-            add_instr(func_data, basic_block, left_logit);
-            let op_value = func_data.dfg_mut().new_value(). 
-                binary(koopa::ir::BinaryOp::And, left_logit, right_logit);
-            add_instr(func_data, basic_block, op_value);
-            op_value
+            add_instr(func_data, basic_block, left_expr);
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            add_basic_block(func_data, &then_bb);
+            add_basic_block(func_data, &finish_bb);
+            let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
+            add_instr(func_data, basic_block, if_br);
+            let right_value = generate_ir_eq_expr(eq_expr, func_data, &mut then_bb, visitor);
+            let right_expr = func_data.dfg_mut().new_value(). 
+                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
+            add_instr(func_data, &mut then_bb, right_expr);
+            let assign_result = func_data.dfg_mut().new_value().
+                store(right_expr, result_value);
+            add_instr(func_data, &mut then_bb, assign_result);
+            let then_jump = func_data.dfg_mut().new_value().jump(finish_bb);
+            add_instr(func_data, &mut then_bb, then_jump);
+            *basic_block = finish_bb;
+            let result_value = func_data.dfg_mut().new_value().load(result_value);
+            add_instr(func_data, basic_block, result_value);
+            result_value
         }
     }
 }
@@ -627,18 +642,34 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData,
         }
         LOrExpr::LOrExpr(lor_expr, land_expr) => {
             let zero = func_data.dfg_mut().new_value().integer(0);
-            let right_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor);
-            let right_logit = func_data.dfg_mut().new_value().
-                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
-            add_instr(func_data, basic_block, right_logit);
+            let one = func_data.dfg_mut().new_value().integer(1);
+            let result_value = func_data.dfg_mut().new_value().alloc(koopa::ir::Type::get_i32());
+            add_instr(func_data, basic_block, result_value);
+            let init_result_value = func_data.dfg_mut().new_value().store(one, result_value);
+            add_instr(func_data, basic_block, init_result_value);
             let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block, visitor);
-            let left_logit = func_data.dfg_mut().new_value().
-                binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
-            add_instr(func_data, basic_block, left_logit);
-            let op_value = func_data.dfg_mut().new_value(). 
-                binary(koopa::ir::BinaryOp::Or, left_logit, right_logit);
-            add_instr(func_data, basic_block, op_value);
-            op_value
+            let left_expr = func_data.dfg_mut().new_value(). 
+                binary(koopa::ir::BinaryOp::Eq, left_value, zero);
+            add_instr(func_data, basic_block, left_expr);
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            add_basic_block(func_data, &then_bb);
+            add_basic_block(func_data, &finish_bb);
+            let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
+            add_instr(func_data, basic_block, if_br);
+            let right_value = generate_ir_land_expr(land_expr, func_data, &mut then_bb, visitor);
+            let right_expr = func_data.dfg_mut().new_value(). 
+                binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
+            add_instr(func_data, &mut then_bb, right_expr);
+            let assign_result = func_data.dfg_mut().new_value().
+                store(right_expr, result_value);
+            add_instr(func_data, &mut then_bb, assign_result);
+            let then_jump = func_data.dfg_mut().new_value().jump(finish_bb);
+            add_instr(func_data, &mut then_bb, then_jump);
+            *basic_block = finish_bb;
+            let result_value = func_data.dfg_mut().new_value().load(result_value);
+            add_instr(func_data, basic_block, result_value);
+            result_value
         }
     }
 }
