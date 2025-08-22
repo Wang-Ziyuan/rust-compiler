@@ -105,6 +105,7 @@ pub enum Stmt {
     BlockStmt(Box<Block>),
     ExprStmt(Box<Expr>),
     EmptyStmt,
+    IfStmt(Box<Expr>, Box<Stmt>, Option<Box<Stmt>>),
 }
 
 #[derive(Debug)]
@@ -274,7 +275,7 @@ impl AstVisitor {
         if self.basic_block_cnt == 1 {
             "%entry".to_string()
         } else {
-            format!("%bb.{}", self.basic_block_cnt)
+            format!("%bb{}", self.basic_block_cnt)
         }
     }
 
@@ -371,6 +372,10 @@ fn add_instr(func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlo
     let _ = func_data.layout_mut().bb_mut(*basic_block).insts_mut().push_key_back(value);
 }
 
+fn add_basic_block(func_data: &mut FunctionData, basic_block: &koopa::ir::BasicBlock) {
+    let _ = func_data.layout_mut().bbs_mut().push_key_back(*basic_block);
+}
+
 fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, visitor: &mut AstVisitor) {
     let func = program.new_func(FunctionData::new(
         format!("@{}", func_def.ident),
@@ -378,24 +383,30 @@ fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, vi
         func_def.func_type.get_koopa_type()));
     let mut func_data = program.func_mut(func);
     let mut entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
-    let _ = func_data.layout_mut().bbs_mut().push_key_back(entry);
+    add_basic_block(&mut func_data, &mut entry);
     generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
 }
 
 fn generate_ir_block(block: &Block, func_data: &mut FunctionData,
-    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) -> Option<koopa::ir::Value> {
     visitor.enter_block();
+    let mut block_value = None;
     for block_item in &block.block_items {
         match block_item {
             BlockItem::Decl(decl) => {
                 generate_ir_decl(decl, func_data, basic_block, visitor);
             }
             BlockItem::Stmt(stmt) => {
-                generate_ir_stmt(stmt, func_data, basic_block, visitor);
+                block_value = generate_ir_stmt(stmt, func_data, basic_block, visitor);
+                match stmt {
+                    Stmt::ReturnStmt(_) => { break; }
+                    _ => {},
+                }
             }
         }
     }
     visitor.exit_block();
+    block_value
 }
 
 fn generate_ir_decl(decl: &Decl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
@@ -467,15 +478,40 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
             let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
             add_instr(func_data, basic_block, assign);
             visitor.add_var_value(lval.ident.as_str(), expr_num, VType::VarVal, Some(block_index));
-            Some(assign)
+            None
         }
         Stmt::EmptyStmt => { None }
         Stmt::BlockStmt(block) => {
-            generate_ir_block(block, func_data, basic_block, visitor);
-            None
+            generate_ir_block(block, func_data, basic_block, visitor)
         }
         Stmt::ExprStmt(expr) => {
             Some(generate_ir_expr(expr, func_data, basic_block, visitor))
+        }
+        Stmt::IfStmt(expr, then_stmt, else_stmt_adapter) => {
+            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor);
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            add_basic_block(func_data, &then_bb);
+            add_basic_block(func_data, &finish_bb);
+            if let Some(else_stmt) = else_stmt_adapter {
+                let mut else_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+                let if_br = func_data.dfg_mut().new_value().branch(expr_value, then_bb, else_bb);
+                add_instr(func_data, basic_block, if_br);
+                add_basic_block(func_data, &else_bb);   
+                if generate_ir_stmt(else_stmt, func_data, &mut else_bb, visitor).is_none() {        
+                    let else_jump = func_data.dfg_mut().new_value().jump(finish_bb);      
+                    add_instr(func_data, &mut else_bb, else_jump);
+                }    
+            } else {
+                let if_br = func_data.dfg_mut().new_value().branch(expr_value, then_bb, finish_bb);
+                add_instr(func_data, basic_block, if_br);
+            }
+            if generate_ir_stmt(then_stmt, func_data, &mut then_bb, visitor).is_none() {
+                let then_jump = func_data.dfg_mut().new_value().jump(finish_bb);
+                add_instr(func_data, &mut then_bb, then_jump);
+            }
+            *basic_block = finish_bb;
+            None
         }
     }
    

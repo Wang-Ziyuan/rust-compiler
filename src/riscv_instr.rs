@@ -26,14 +26,15 @@ pub enum RiscvOpType {
     Add,
     Addi,
     And,
+    Bnez,
     Div,
+    Jump,
     LoadImm,
     LoadWord,
     Mod,
     Move,
     Mul,
     Or,
-    Sgt,
     Seqz,
     Slt,
     Sltu,
@@ -48,14 +49,15 @@ impl fmt::Display for RiscvOpType {
             RiscvOpType::Add => write!(f, "add"),
             RiscvOpType::Addi => write!(f, "addi"),
             RiscvOpType::And => write!(f, "and"),
+            RiscvOpType::Bnez => write!(f, "bnez"),
             RiscvOpType::Div => write!(f, "div"),
+            RiscvOpType::Jump => write!(f, "j"),
             RiscvOpType::LoadImm => write!(f, "li"),
             RiscvOpType::LoadWord => write!(f, "lw"),
             RiscvOpType::Mod => write!(f, "rem"),
             RiscvOpType::Move => write!(f, "mv"),
             RiscvOpType::Mul => write!(f, "mul"),
             RiscvOpType::Or => write!(f, "or"),
-            RiscvOpType::Sgt => write!(f, "sgt"),
             RiscvOpType::Seqz => write!(f, "seqz"),
             RiscvOpType::Slt => write!(f, "slt"),
             RiscvOpType::Sltu => write!(f, "sltu"),
@@ -173,5 +175,28 @@ pub struct RiscvOpRegRegImmInstr {
 impl RiscvInstr for RiscvOpRegRegImmInstr {
     fn to_string(&self) -> String {
         format!(" {} {}, {}, {}", self.op_type, self.rd, self.rs, self.imm)
+    }
+}
+
+pub struct RiscvOpRegTagInstr {
+    pub op_type: RiscvOpType,
+    pub rs: RiscvReg, 
+    pub tag: String,
+}
+
+impl RiscvInstr for RiscvOpRegTagInstr {
+    fn to_string(&self) -> String {
+        format!(" {} {}, {}", self.op_type, self.rs, self.tag)
+    }
+}
+
+pub struct RiscvOpTagInstr {
+    pub op_type: RiscvOpType,
+    pub tag: String,
+}
+
+impl RiscvInstr for RiscvOpTagInstr {
+    fn to_string(&self) -> String {
+        format!(" {} {}", self.op_type, self.tag)
     }
 }
