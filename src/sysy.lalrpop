@@ -81,16 +81,20 @@ OtherStmt: Stmt = {
   ";" => Stmt::EmptyStmt,
   <block: Block> => Stmt::BlockStmt(Box::new(<>)),
   <expr: Expr> ";" => Stmt::ExprStmt(<>),
+  "break" ";" => Stmt::BreakStmt,
+  "continue" ";" => Stmt::ContinueStmt,
 }
 
 MatchedIf: Stmt = {
   "if" "(" <expr: Expr> ")" <then_stmt: MatchedIf> "else" <else_stmt: MatchedIf> => Stmt::IfStmt(expr, Box::new(then_stmt), Some(Box::new(else_stmt))),
   <other_stmt: OtherStmt> => other_stmt,
+    "while" "(" <expr: Expr> ")" <stmt: MatchedIf> => Stmt::WhileStmt(expr, Box::new(stmt)),
 }
 
 UnmatchedIf: Stmt = {
   "if" "(" <expr: Expr> ")" <then_stmt: Stmt> => Stmt::IfStmt(expr, Box::new(then_stmt), None),
   "if" "(" <expr: Expr> ")" <then_stmt: MatchedIf> "else" <else_stmt: UnmatchedIf> => Stmt::IfStmt(expr, Box::new(then_stmt), Some(Box::new(else_stmt))),
+    "while" "(" <expr: Expr> ")" <stmt: UnmatchedIf> => Stmt::WhileStmt(expr, Box::new(stmt)),
 }
 
 Expr : Box<Expr> = <l_or_expr: LOrExpr> => Box::new(Expr { <> });

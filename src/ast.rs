@@ -106,6 +106,9 @@ pub enum Stmt {
     ExprStmt(Box<Expr>),
     EmptyStmt,
     IfStmt(Box<Expr>, Box<Stmt>, Option<Box<Stmt>>),
+    WhileStmt(Box<Expr>, Box<Stmt>),
+    BreakStmt,
+    ContinueStmt,
 }
 
 #[derive(Debug)]
@@ -258,6 +261,7 @@ struct AstVisitor {
     pub variable_koopa_table: Vec<HashMap<String, koopa::ir::Value>>,
     pub table_index: usize,
     pub basic_block_cnt: u32,
+    pub loop_table: Vec<LoopInfo>,
 }
 
 impl AstVisitor { 
@@ -267,15 +271,20 @@ impl AstVisitor {
             variable_koopa_table: Vec::new(),
             table_index: 0,
             basic_block_cnt: 0,
+            loop_table: Vec::new(),
         }
     }
 
-    fn get_basic_block_name(&mut self) -> String {
+    fn get_basic_block_name(&mut self, name: Option<&str>) -> String {
         self.basic_block_cnt += 1;
         if self.basic_block_cnt == 1 {
             "%entry".to_string()
         } else {
-            format!("%bb{}", self.basic_block_cnt)
+            if let Some(name) = name {
+                format!("%{}{}", name, self.basic_block_cnt)
+            } else {
+                format!("%bb{}", self.basic_block_cnt)
+            }
         }
     }
 
@@ -289,6 +298,14 @@ impl AstVisitor {
         self.table_index -= 1;
         self.var_table.pop();
         self.variable_koopa_table.pop();
+    }
+
+    fn enter_while(&mut self, loop_entry: koopa::ir::BasicBlock, loop_exit: koopa::ir::BasicBlock) {
+        self.loop_table.push(LoopInfo { loop_entry, loop_exit });
+    }
+
+    fn exit_while(&mut self) {
+        self.loop_table.pop();
     }
 
     fn get_var_type(&self, ident: &str) -> Option<VType> {
@@ -359,6 +376,11 @@ enum VType {
     VarValUninit,
 }
 
+struct LoopInfo {
+    pub loop_entry: koopa::ir::BasicBlock,
+    pub loop_exit: koopa::ir::BasicBlock,
+}
+
 impl GenerateIR for CompUnit {
     fn generate_ir(&self) -> koopa::ir::Program {
         let mut program = koopa::ir::Program::new();
@@ -382,7 +404,7 @@ fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, vi
         vec![],
         func_def.func_type.get_koopa_type()));
     let mut func_data = program.func_mut(func);
-    let mut entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+    let mut entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(None)));
     add_basic_block(&mut func_data, &mut entry);
     generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
 }
@@ -399,7 +421,7 @@ fn generate_ir_block(block: &Block, func_data: &mut FunctionData,
             BlockItem::Stmt(stmt) => {
                 block_value = generate_ir_stmt(stmt, func_data, basic_block, visitor);
                 match stmt {
-                    Stmt::ReturnStmt(_) => { break; }
+                    Stmt::ReturnStmt(_) | Stmt::BreakStmt | Stmt::ContinueStmt => { break; }
                     _ => {},
                 }
             }
@@ -453,10 +475,9 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
             let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
             add_instr(func_data, basic_block, def_value);
             let init_value = generate_ir_expr(&init_val.expr, func_data, basic_block, visitor);
-            let init_num = init_val.expr.compute_expr_val(visitor);
             let store_value = func_data.dfg_mut().new_value().store(init_value, def_value);
             add_instr(func_data, basic_block, store_value);
-            visitor.add_var_value(ident, init_num, VType::VarVal, None);
+            visitor.add_var_value(ident, -1, VType::VarVal, None);
             visitor.combine_var_koopa_value(ident, def_value);
         }
     }
@@ -472,12 +493,10 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
             Some(ret)
         }
         Stmt::AssignStmt(lval, expr) => {
-            let expr_num = expr.compute_expr_val(visitor);
-            let expr_value = func_data.dfg_mut().new_value().integer(expr_num);
-            let (lval_value, block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
+            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor);
+            let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
             let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
             add_instr(func_data, basic_block, assign);
-            visitor.add_var_value(lval.ident.as_str(), expr_num, VType::VarVal, Some(block_index));
             None
         }
         Stmt::EmptyStmt => { None }
@@ -489,12 +508,12 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
         }
         Stmt::IfStmt(expr, then_stmt, else_stmt_adapter) => {
             let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor);
-            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
-            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("then"))));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("endif"))));
             add_basic_block(func_data, &then_bb);
             add_basic_block(func_data, &finish_bb);
             if let Some(else_stmt) = else_stmt_adapter {
-                let mut else_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+                let mut else_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("else"))));
                 let if_br = func_data.dfg_mut().new_value().branch(expr_value, then_bb, else_bb);
                 add_instr(func_data, basic_block, if_br);
                 add_basic_block(func_data, &else_bb);   
@@ -512,6 +531,40 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
             }
             *basic_block = finish_bb;
             None
+        }
+        Stmt::WhileStmt(expr, while_stmt) => {
+            let mut while_entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("while_entry"))));
+            let mut while_body = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("while_body"))));
+            let while_finish = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("while_finish"))));
+            add_basic_block(func_data, &while_entry);
+            add_basic_block(func_data, &while_body);
+            add_basic_block(func_data, &while_finish);
+            visitor.enter_while(while_entry, while_finish);
+            let jump_to_entry = func_data.dfg_mut().new_value().jump(while_entry);
+            add_instr(func_data, basic_block, jump_to_entry);
+            let expr_value = generate_ir_expr(expr, func_data, &mut while_entry, visitor);
+            let while_br = func_data.dfg_mut().new_value().branch(expr_value, while_body, while_finish);
+            add_instr(func_data, &mut while_entry, while_br);
+            let while_body_value = generate_ir_stmt(while_stmt, func_data, &mut while_body, visitor);
+            if while_body_value.is_none() {
+                let while_body_jump = func_data.dfg_mut().new_value().jump(visitor.loop_table.last().unwrap().loop_entry);
+                add_instr(func_data, &mut while_body, while_body_jump);
+            }
+            visitor.exit_while();
+            *basic_block = while_finish;
+            None
+        }
+        Stmt::BreakStmt => {
+            let jump_target = visitor.loop_table.last().unwrap().loop_exit;
+            let jump_value = func_data.dfg_mut().new_value().jump(jump_target);
+            add_instr(func_data, basic_block, jump_value);
+            Some(jump_value)
+        }
+        Stmt::ContinueStmt => {
+            let jump_target = visitor.loop_table.last().unwrap().loop_entry;
+            let jump_value = func_data.dfg_mut().new_value().jump(jump_target);
+            add_instr(func_data, basic_block, jump_value);
+            Some(jump_value)
         }
     }
    
@@ -610,8 +663,8 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
             let left_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
             add_instr(func_data, basic_block, left_expr);
-            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
-            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("left_true"))));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("end_and"))));
             add_basic_block(func_data, &then_bb);
             add_basic_block(func_data, &finish_bb);
             let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
@@ -651,8 +704,8 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData,
             let left_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::Eq, left_value, zero);
             add_instr(func_data, basic_block, left_expr);
-            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
-            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name()));
+            let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("left_false"))));
+            let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("end_or"))));
             add_basic_block(func_data, &then_bb);
             add_basic_block(func_data, &finish_bb);
             let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
@@ -715,7 +768,7 @@ fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut Function
                     let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
                     func_data.dfg_mut().new_value().integer(l_val_value)
                 }
-                Some(VType::VarVal)  => {
+                Some(VType::VarVal) | Some(VType::VarValUninit) => {
                     let (source_value, _) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
                     let load_value = func_data.dfg_mut().new_value().load(source_value);
                     add_instr(func_data, basic_block, load_value);
