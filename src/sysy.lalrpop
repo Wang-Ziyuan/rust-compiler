@@ -9,15 +9,55 @@ match {
     _ 
 }
 
-pub CompUnit: CompUnit = <func_def: FuncDef> => CompUnit { <> };
+pub CompUnit: CompUnit = {
+    <items: CompUnitItem*> => {
+        let mut func_defs = vec![];
+        let mut global_var_defs = vec![];
+        for item in items {
+            match item {
+                CompUnitItem::FuncDef(def) => func_defs.push(def),
+                CompUnitItem::Decl(decl) => global_var_defs.push(decl),
+            }
+        }
+        CompUnit { func_defs, global_var_defs }
+    }
+};
+
+CompUnitItem: CompUnitItem = {
+    #[precedence(level="0")]
+    <FuncDef> => CompUnitItem::FuncDef(<>),
+    #[precedence(level="1")]
+    <Decl>    => CompUnitItem::Decl(<>),
+};
 
 FuncDef: FuncDef = {
-  <func_type: FuncType> <ident: Ident> "(" ")" <block: Block> => {
+  <func_type: AstType> <ident: Ident> "(" <func_params: FuncFParams> ")" <block: Block> => {
     FuncDef { <> }
+  },
+  <func_type: AstType> <ident: Ident> "(" ")" <block: Block> => {
+    let func_params = FuncFParams { params: Vec::new() };
+    FuncDef { func_type, ident, func_params, block }
   }
 }
 
-FuncType: FuncType = "int" => FuncType::Int;
+FuncFParams: FuncFParams = {
+  <fisrt: FuncFParam> <rest: ("," FuncFParam)*> => {
+    let mut func_fparams = vec![fisrt];
+    for (_, func_fparam) in rest {
+      func_fparams.push(func_fparam);
+    }
+    FuncFParams { params: func_fparams }
+  }
+}
+
+FuncFParam: FuncFParam = {
+  <base_type: AstType> <ident: Ident> => FuncFParam { <> },
+}
+
+AstType: AstType = {
+  "int" => AstType::Int,
+  "void" => AstType::Void,
+}
 
 Block: Block = "{" <block_items: BlockItem*> "}" => Block { <> };
 
@@ -32,7 +72,10 @@ Decl: Decl = {
 }
 
 ConstDecl: ConstDecl = {
-  "const" <base_type: BType> <first: ConstDef> <rest: ("," ConstDef)*> ";" => {
+  "const" <base_type: AstType> <first: ConstDef> <rest: ("," ConstDef)*> ";" => {
+    if base_type == AstType::Void {
+      panic!("void type is not allowed in constant declaration");
+    }
     let mut const_defs = vec![first];
     for (_, const_def) in rest {
       const_defs.push(const_def);
@@ -54,7 +97,10 @@ ConstExpr : Box<ConstExpr> = {
 }
 
 VarDecl : VarDecl = {
-  <base_type: BType> <first: VarDef> <rest: ("," VarDef)*> ";" => {
+  <base_type: AstType> <first: VarDef> <rest: ("," VarDef)*> ";" => {
+    if base_type == AstType::Void {
+      panic!("void type is not allowed in variable declaration");
+    }
     let mut var_defs = vec![first];
     for (_, var_def) in rest {
       var_defs.push(var_def);
@@ -112,6 +158,21 @@ LVal : LVal = {
 UnaryExpr : Box<UnaryExpr> = {
   <primary_expr: PrimaryExpr> => Box::new(UnaryExpr::PrimaryExpr(<>)),
   <unary_op: UnaryOp> <unary_expr: UnaryExpr> => Box::new(UnaryExpr::UnaryExpr(<>)),
+  <ident: Ident> "(" ")" => {
+    let func_rparams = FuncRParams { params: vec![] };
+    Box::new(UnaryExpr::FuncCallExpr(ident, func_rparams))
+  },
+  <ident: Ident> "(" <func_rparams: FuncRParams> ")" => Box::new(UnaryExpr::FuncCallExpr(<>)),
+}
+
+FuncRParams: FuncRParams = {
+  <first: Expr> <rest: ("," Expr)*> => {
+    let mut params = vec![first];
+    for (_, expr) in rest {
+      params.push(expr);
+    }
+    FuncRParams { params }
+  }
 }
 
 MulExpr : Box<MulExpr> = {
@@ -171,10 +232,6 @@ RelOp: RelOp = {
 EqOp: EqOp = {
   "==" => EqOp::Eq,
   "!=" => EqOp::Neq,
-}
-
-BType: BType = {
-  "int" => BType::Int,
 }
 
 Number: i32 = <num: IntConst> => <>;

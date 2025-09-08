@@ -1,29 +1,48 @@
-use koopa::ir::{builder::{BasicBlockBuilder, LocalInstBuilder, ValueBuilder}, FunctionData, Type};
+use koopa::ir::{FunctionData, Type, builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder}};
 use std::collections::HashMap;
+use crate::sysy_decl::*;
 
 #[derive(Debug)]
 pub struct CompUnit {
-    pub func_def: FuncDef,
+    pub func_defs: Vec<FuncDef>,
+    pub global_var_defs: Vec<Decl>,
+}
+
+pub enum CompUnitItem {
+    FuncDef(FuncDef),
+    Decl(Decl),
 }
 
 #[derive(Debug)]
 pub struct FuncDef {
-    pub func_type: FuncType,
+    pub func_type: AstType,
     pub ident: String,
+    pub func_params: FuncFParams,
     pub block: Block,
 }
 
 #[derive(Debug)]
-pub enum FuncType {
+pub struct FuncFParams {
+    pub params: Vec<FuncFParam>,
+}
+
+#[derive(Debug)]
+pub struct FuncFParam {
+    pub base_type: AstType,
+    pub ident: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AstType {
     Int,
     Void,
 }
 
-impl FuncType {
-    fn get_koopa_type(&self) -> koopa::ir::Type {
+impl AstType {
+    fn to_koopa_type(&self) -> koopa::ir::Type {
         match self {
-            FuncType::Int => Type::get_i32(),
-            FuncType::Void => Type::get_unit(),
+            AstType::Int => Type::get_i32(),
+            AstType::Void => Type::get_unit(),
             _ => unreachable!(),
         }
     }
@@ -48,21 +67,8 @@ pub enum Decl {
 
 #[derive(Debug)]
 pub struct ConstDecl {
-    pub base_type: BType,
+    pub base_type: AstType,
     pub const_defs: Vec<ConstDef>,
-}
-
-#[derive(Debug)]
-pub enum BType {
-    Int,
-}
-
-impl BType {
-    fn to_koopa_type(&self) -> koopa::ir::Type {
-        match self {
-            BType::Int => Type::get_i32()
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -83,7 +89,7 @@ pub struct ConstExpr {
 
 #[derive(Debug)]
 pub struct VarDecl {
-    pub base_type: BType,
+    pub base_type: AstType,
     pub var_defs: Vec<VarDef>,
 }
 
@@ -209,6 +215,12 @@ impl EqOp {
 pub enum UnaryExpr {
     PrimaryExpr(Box<PrimaryExpr>),
     UnaryExpr(UnaryOp, Box<UnaryExpr>),
+    FuncCallExpr(String, FuncRParams),
+}
+
+#[derive(Debug)]
+pub struct FuncRParams {
+    pub params: Vec<Box<Expr>>,
 }
 
 #[derive(Debug)]
@@ -256,12 +268,21 @@ pub trait GenerateIR {
     fn generate_ir(&self) -> koopa::ir::Program;
 }
 
+#[derive(Debug, Clone)]
+struct FunctionInfo {
+    function: koopa::ir::Function,
+    ret_type: koopa::ir::Type,
+}
+
 struct AstVisitor {
     pub var_table: Vec<HashMap<String, VarTableItem>>,
     pub variable_koopa_table: Vec<HashMap<String, koopa::ir::Value>>,
     pub table_index: usize,
     pub basic_block_cnt: u32,
     pub loop_table: Vec<LoopInfo>,
+    pub global_func_table: HashMap<String, FunctionInfo>,
+    pub global_var_table: HashMap<String, VarTableItem>,
+    pub global_variable_koopa_table: HashMap<String, koopa::ir::Value>,
 }
 
 impl AstVisitor { 
@@ -272,7 +293,18 @@ impl AstVisitor {
             table_index: 0,
             basic_block_cnt: 0,
             loop_table: Vec::new(),
+            global_func_table: HashMap::new(),
+            global_var_table: HashMap::new(),
+            global_variable_koopa_table: HashMap::new(),
         }
+    }
+
+    fn local_clear(&mut self) {
+        self.var_table.clear();
+        self.variable_koopa_table.clear();
+        self.table_index = 0;
+        self.basic_block_cnt = 0;
+        self.loop_table.clear();
     }
 
     fn get_basic_block_name(&mut self, name: Option<&str>) -> String {
@@ -308,6 +340,10 @@ impl AstVisitor {
         self.loop_table.pop();
     }
 
+    fn get_function(&self, name: &str) -> Option<FunctionInfo> {
+        self.global_func_table.get(name).cloned()
+    }
+
     fn get_var_type(&self, ident: &str) -> Option<VType> {
         for var_table in self.var_table.iter().rev() {
             match var_table.get(ident) {
@@ -317,6 +353,9 @@ impl AstVisitor {
                 _ => {},
             }
         }  
+        if let Some(VarTableItem { value_type,..}) = self.global_var_table.get(ident) {
+            return Some(value_type.clone());
+        }
         None
     }
 
@@ -335,6 +374,9 @@ impl AstVisitor {
                 _ => {},
             }
         }
+        if let Some(VarTableItem { value_type, num}) = self.global_var_table.get(ident) {
+            return Some(*num);
+        }
         None
     }
 
@@ -350,6 +392,10 @@ impl AstVisitor {
         self.add_var_value(ident, -1, VType::VarValUninit, None);
     }
 
+    fn def_function(&mut self, name: &str, function: koopa::ir::Function, ret_type: koopa::ir::Type) {
+        self.global_func_table.insert(name.to_string(), FunctionInfo { function, ret_type });
+    }
+
     fn combine_var_koopa_value(&mut self, ident:&str, koopa_value: koopa::ir::Value) {
         self.variable_koopa_table[self.table_index - 1].insert(ident.to_string(), koopa_value);
     }
@@ -359,6 +405,9 @@ impl AstVisitor {
             if let Some(v) = self.variable_koopa_table[i].get(ident) {
                 return Some((v.clone(), i));
             }
+        }
+        if let Some(v) = self.global_variable_koopa_table.get(ident) {
+            return Some((v.clone(), self.table_index + 1));
         }
         None
     }
@@ -385,7 +434,55 @@ impl GenerateIR for CompUnit {
     fn generate_ir(&self) -> koopa::ir::Program {
         let mut program = koopa::ir::Program::new();
         let mut visitor = AstVisitor::new();
-        generate_ir_func_def(&self.func_def, &mut program, &mut visitor);
+        // 预先声明所有SysY库函数
+        SYSY_FUNCTIONS.with(|sysy_functions| {
+            for sysy_decl in sysy_functions.iter() {
+                let sysy_func = program.new_func(FunctionData::new_decl(
+                    format!("@{}", sysy_decl.name.clone()),
+                    sysy_decl.params.clone(),
+                    sysy_decl.ret_type.clone()
+                ));
+                visitor.def_function(sysy_decl.name.as_str(), sysy_func, sysy_decl.ret_type.clone());
+            }
+        });
+        for global_decl in &self.global_var_defs {
+            match global_decl {
+                Decl::ConstDecl(const_decl) => {
+                    for const_def in &const_decl.const_defs {
+                        let const_var_name = const_def.ident.clone();
+                        let const_var_value = const_def.const_init_val.const_expr.compute_expr_val(&mut visitor);
+                        visitor.global_var_table.insert(const_var_name, VarTableItem { value_type: VType::ConstVal, num: const_var_value });
+                    }
+                }
+                Decl::VarDecl(var_decl) => {
+                    let basic_type = var_decl.base_type.to_koopa_type();
+                    for var_def in &var_decl.var_defs {
+                        let var_value;
+                        let var_name;
+                        match var_def {
+                            VarDef::Ident(ident) => {
+                                var_name = ident.clone();
+                                visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: 0 });
+                                var_value = program.new_value().zero_init(basic_type.clone());
+                            }
+                            VarDef::IdentWithInit(ident, init_val) => {
+                                var_name = ident.clone();
+                                let init_value = init_val.expr.compute_expr_val(&mut visitor);
+                                visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: init_value });
+                                var_value = program.new_value().integer(init_value);
+                            }
+                        }
+                        let global_value = program.new_value().global_alloc(var_value);
+                        visitor.global_variable_koopa_table.insert(var_name.clone(), global_value);
+                        program.set_value_name(global_value, Some(format!("@{}", var_name)));
+                    }           
+                }
+            }
+        }
+        for func_def in &self.func_defs {
+            generate_ir_func_def(func_def, &mut program, &mut visitor);
+            visitor.local_clear();
+        }
         program
     }
 }
@@ -399,19 +496,32 @@ fn add_basic_block(func_data: &mut FunctionData, basic_block: &koopa::ir::BasicB
 }
 
 fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, visitor: &mut AstVisitor) {
+    let params_type: Vec<Type> = func_def.func_params.params.iter().map(|param| param.base_type.to_koopa_type()).collect();
     let func = program.new_func(FunctionData::new(
         format!("@{}", func_def.ident),
-        vec![],
-        func_def.func_type.get_koopa_type()));
+        params_type.clone(),
+        func_def.func_type.to_koopa_type()));
+    visitor.def_function(func_def.ident.as_str(), func.clone(), func_def.func_type.to_koopa_type());
     let mut func_data = program.func_mut(func);
     let mut entry = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(None)));
     add_basic_block(&mut func_data, &mut entry);
-    generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
+    visitor.enter_block();
+    for i in 0..params_type.len() {
+        let param = &func_def.func_params.params[i];
+        visitor.add_var_value(param.ident.as_str(), i as i32, VType::VarVal, None);
+        let func_param = func_data.params()[i];
+        visitor.combine_var_koopa_value(param.ident.as_str(), func_param);
+    }
+    let func_value = generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
+    if func_value.is_none() {
+        let ret_value = func_data.dfg_mut().new_value().ret(None);
+        add_instr(&mut func_data, &mut entry, ret_value);
+    }
+    visitor.exit_block();
 }
 
 fn generate_ir_block(block: &Block, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) -> Option<koopa::ir::Value> {
-    visitor.enter_block();
     let mut block_value = None;
     for block_item in &block.block_items {
         match block_item {
@@ -427,7 +537,6 @@ fn generate_ir_block(block: &Block, func_data: &mut FunctionData,
             }
         }
     }
-    visitor.exit_block();
     block_value
 }
 
@@ -474,7 +583,7 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
         VarDef::IdentWithInit(ident, init_val) => {
             let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
             add_instr(func_data, basic_block, def_value);
-            let init_value = generate_ir_expr(&init_val.expr, func_data, basic_block, visitor);
+            let init_value = generate_ir_expr(&init_val.expr, func_data, basic_block, visitor).unwrap();
             let store_value = func_data.dfg_mut().new_value().store(init_value, def_value);
             add_instr(func_data, basic_block, store_value);
             visitor.add_var_value(ident, -1, VType::VarVal, None);
@@ -487,13 +596,13 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
     -> Option<koopa::ir::Value> {
     match stmt {
         Stmt::ReturnStmt(expr) => {
-            let ans = generate_ir_expr(expr, func_data, basic_block, visitor);
+            let ans = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
             let ret = func_data.dfg_mut().new_value().ret(Some(ans));
             add_instr(func_data, basic_block, ret);
             Some(ret)
         }
         Stmt::AssignStmt(lval, expr) => {
-            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor);
+            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
             let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
             let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
             add_instr(func_data, basic_block, assign);
@@ -501,13 +610,16 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
         }
         Stmt::EmptyStmt => { None }
         Stmt::BlockStmt(block) => {
-            generate_ir_block(block, func_data, basic_block, visitor)
+            visitor.enter_block();
+            let ret_value = generate_ir_block(block, func_data, basic_block, visitor);
+            visitor.exit_block();
+            ret_value
         }
         Stmt::ExprStmt(expr) => {
-            Some(generate_ir_expr(expr, func_data, basic_block, visitor))
+            generate_ir_expr(expr, func_data, basic_block, visitor)
         }
         Stmt::IfStmt(expr, then_stmt, else_stmt_adapter) => {
-            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor);
+            let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
             let mut then_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("then"))));
             let finish_bb = func_data.dfg_mut().new_bb().basic_block(Some(visitor.get_basic_block_name(Some("endif"))));
             add_basic_block(func_data, &then_bb);
@@ -542,7 +654,7 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
             visitor.enter_while(while_entry, while_finish);
             let jump_to_entry = func_data.dfg_mut().new_value().jump(while_entry);
             add_instr(func_data, basic_block, jump_to_entry);
-            let expr_value = generate_ir_expr(expr, func_data, &mut while_entry, visitor);
+            let expr_value = generate_ir_expr(expr, func_data, &mut while_entry, visitor).unwrap();
             let while_br = func_data.dfg_mut().new_value().branch(expr_value, while_body, while_finish);
             add_instr(func_data, &mut while_entry, while_br);
             let while_body_value = generate_ir_stmt(while_stmt, func_data, &mut while_body, visitor);
@@ -571,84 +683,84 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
 }
 
 fn generate_ir_expr(expr: &Expr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) 
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     generate_ir_lor_expr(&expr.l_or_expr, func_data, basic_block, visitor)
 }
 
 fn generate_ir_mul_expr(mul_expr: &MulExpr, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match mul_expr {
         MulExpr::UnaryExpr(unary_expr) => {
             generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor)
         }
         MulExpr::MulExpr(mul_expr,binary_op , unary_expr ) => {
-            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor);
-            let left_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor);
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor).unwrap();
+            let left_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor).unwrap();
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(binary_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
-            op_value
+            Some(op_value)
         }
     }
 }
 
 fn generate_ir_add_expr(add_expr: &AddExpr, func_data: &mut FunctionData, 
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match add_expr {
         AddExpr::MulExpr(mul_expr) => {
             generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor)
         }
         AddExpr::AddExpr(add_expr, binary_op, mul_expr) => {
-            let right_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor);
-            let left_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor);
+            let right_value = generate_ir_mul_expr(mul_expr, func_data, basic_block, visitor).unwrap();
+            let left_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor).unwrap();
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(binary_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
-            op_value
+            Some(op_value)
         }
     }
 }
 
 fn generate_ir_rel_expr(rel_expr: &RelExpr, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match rel_expr {
         RelExpr::AddExpr(add_expr) => {
             generate_ir_add_expr(add_expr, func_data, basic_block, visitor)
         }
         RelExpr::RelExpr(rel_expr, rel_op, add_expr) => {
-            let right_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor);
-            let left_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor);
+            let right_value = generate_ir_add_expr(add_expr, func_data, basic_block, visitor).unwrap();
+            let left_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor).unwrap();
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(rel_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
-            op_value
+            Some(op_value)
         }
     }
 }
 
 fn generate_ir_eq_expr(eq_expr: &EqExpr, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match eq_expr {
         EqExpr::RelExpr(rel_expr) => {
             generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor)
         }
         EqExpr::EqExpr(eq_expr, eq_op, rel_expr) => {
-            let right_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor);
-            let left_value = generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor);
+            let right_value = generate_ir_rel_expr(rel_expr, func_data, basic_block, visitor).unwrap();
+            let left_value = generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor).unwrap();
             let op_value = func_data.dfg_mut().new_value(). 
                 binary(eq_op.get_koopa_op_type(), left_value, right_value);
             add_instr(func_data, basic_block, op_value);
-            op_value
+            Some(op_value)
         }
     }
 }
 
 fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match land_expr {
         LAndExpr::EqExpr(eq_expr) => {
             generate_ir_eq_expr(eq_expr, func_data, basic_block, visitor)
@@ -659,7 +771,7 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
             add_instr(func_data, basic_block, result_value);
             let init_result_value = func_data.dfg_mut().new_value().store(zero, result_value);
             add_instr(func_data, basic_block, init_result_value);
-            let left_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_land_expr(land_expr, func_data, basic_block, visitor).unwrap();
             let left_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::NotEq, left_value, zero);
             add_instr(func_data, basic_block, left_expr);
@@ -669,7 +781,7 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
             add_basic_block(func_data, &finish_bb);
             let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
             add_instr(func_data, basic_block, if_br);
-            let right_value = generate_ir_eq_expr(eq_expr, func_data, &mut then_bb, visitor);
+            let right_value = generate_ir_eq_expr(eq_expr, func_data, &mut then_bb, visitor).unwrap();
             let right_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
             add_instr(func_data, &mut then_bb, right_expr);
@@ -681,14 +793,14 @@ fn generate_ir_land_expr(land_expr: &LAndExpr, func_data: &mut FunctionData,
             *basic_block = finish_bb;
             let result_value = func_data.dfg_mut().new_value().load(result_value);
             add_instr(func_data, basic_block, result_value);
-            result_value
+            Some(result_value)
         }
     }
 }
 
 fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData, 
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match lor_expr {
         LOrExpr::LAndExpr(land_expr) => {
             generate_ir_land_expr(land_expr, func_data, basic_block, visitor)
@@ -700,7 +812,7 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData,
             add_instr(func_data, basic_block, result_value);
             let init_result_value = func_data.dfg_mut().new_value().store(one, result_value);
             add_instr(func_data, basic_block, init_result_value);
-            let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block, visitor);
+            let left_value = generate_ir_lor_expr(lor_expr, func_data, basic_block, visitor).unwrap();
             let left_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::Eq, left_value, zero);
             add_instr(func_data, basic_block, left_expr);
@@ -710,7 +822,7 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData,
             add_basic_block(func_data, &finish_bb);
             let if_br = func_data.dfg_mut().new_value().branch(left_expr, then_bb, finish_bb);
             add_instr(func_data, basic_block, if_br);
-            let right_value = generate_ir_land_expr(land_expr, func_data, &mut then_bb, visitor);
+            let right_value = generate_ir_land_expr(land_expr, func_data, &mut then_bb, visitor).unwrap();
             let right_expr = func_data.dfg_mut().new_value(). 
                 binary(koopa::ir::BinaryOp::NotEq, right_value, zero);
             add_instr(func_data, &mut then_bb, right_expr);
@@ -722,20 +834,20 @@ fn generate_ir_lor_expr(lor_expr: &LOrExpr, func_data: &mut FunctionData,
             *basic_block = finish_bb;
             let result_value = func_data.dfg_mut().new_value().load(result_value);
             add_instr(func_data, basic_block, result_value);
-            result_value
+            Some(result_value)
         }
     }
 }
 
 fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match unary_expr {
         UnaryExpr::PrimaryExpr(primary_expr) => {
             generate_ir_primary_expr(primary_expr, func_data, basic_block, visitor)
         }
         UnaryExpr::UnaryExpr(unary_op, unary_expr) => {
-            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor);
+            let right_value = generate_ir_unary_expr(unary_expr, func_data, basic_block, visitor).unwrap();
             let zero = func_data.dfg_mut().new_value().integer(0);
             let op_value = match unary_op {
                 UnaryOp::Plus => right_value,
@@ -746,33 +858,59 @@ fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData,
             if (*unary_op) != UnaryOp::Plus {
                 add_instr(func_data, basic_block, op_value);
             }
-            op_value
+            Some(op_value)
         } 
+        UnaryExpr::FuncCallExpr(func_name, func_params) => {
+            let FunctionInfo { function: callee, ret_type } = visitor.get_function(func_name).unwrap();
+            let mut args = vec![];
+            for param in &func_params.params {
+                args.push(generate_ir_expr(&param, func_data, basic_block, visitor).unwrap());
+            }
+            let call_value = func_data.dfg_mut().new_value().call(callee, args);
+            add_instr(func_data, basic_block, call_value);
+            if ret_type.is_unit() {
+                None
+            } else {
+                Some(call_value)
+            }
+        }
         _ => unreachable!(),
     }
 }
 
 fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
-    -> koopa::ir::Value {
+    -> Option<koopa::ir::Value> {
     match primary_expr { 
         PrimaryExpr::Expr(expr) => {
             generate_ir_expr(expr, func_data, basic_block, visitor)
         }
         PrimaryExpr::Num(num) => {
-            func_data.dfg_mut().new_value().integer(*num)
+            Some(func_data.dfg_mut().new_value().integer(*num))
         }
         PrimaryExpr::LVal(l_val) => {
             match visitor.get_var_type(l_val.ident.as_str()) {
                 Some(VType::ConstVal) => {
                     let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
-                    func_data.dfg_mut().new_value().integer(l_val_value)
+                    Some(func_data.dfg_mut().new_value().integer(l_val_value))
                 }
                 Some(VType::VarVal) | Some(VType::VarValUninit) => {
-                    let (source_value, _) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
-                    let load_value = func_data.dfg_mut().new_value().load(source_value);
-                    add_instr(func_data, basic_block, load_value);
-                    load_value
+                    let (source_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+                    if block_index >= visitor.table_index {
+                        // 全局变量
+                        let load_value = func_data.dfg_mut().new_value().load(source_value);
+                        add_instr(func_data, basic_block, load_value);
+                        Some(load_value)
+                    } else {
+                        match func_data.dfg().value(source_value).ty().kind() {
+                            koopa::ir::TypeKind::Pointer(_) => {
+                                let load_value = func_data.dfg_mut().new_value().load(source_value);
+                                add_instr(func_data, basic_block, load_value);
+                                Some(load_value)
+                            } 
+                            _ => Some(source_value)
+                        }
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -914,6 +1052,9 @@ impl ComputeExpr for UnaryExpr {
                     UnaryOp::Minus => -value,
                     UnaryOp::Not => !value,
                 }
+            }
+            UnaryExpr::FuncCallExpr(_, _) => { 
+                unreachable!()
             }
         }
     }

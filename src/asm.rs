@@ -3,13 +3,26 @@ use koopa::ir::ValueKind;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-pub struct AsmVisitor {
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum FunctionNodeType {
+    LeafFunction,
+    InternalFunction,
+}
+
+pub struct AsmVisitor<'a> {
+    pub final_instrs: Vec<Box<dyn RiscvInstr>>,
+    pub prologue: Vec<Box<dyn RiscvInstr>>,
     pub instrs: Vec<Box<dyn RiscvInstr>>,
+    pub epilogue: Vec<Box<dyn RiscvInstr>>,
     pub reg_usage: HashMap<RiscvReg, Option<koopa::ir::Value>>,
     pub value_location: HashMap<koopa::ir::Value, ValueLocation>,
     pub stack_top: i32,
     pub stack_size: i32,
     pub cycle_id: u32,
+    pub function_type: FunctionNodeType,
+    pub serve_program: Option<&'a koopa::ir::Program>,
+    pub local_param_set: HashSet<koopa::ir::Value>,
+    pub global_var_set: HashSet<koopa::ir::Value>,
 }
 
 pub struct ValueLocation {
@@ -20,19 +33,23 @@ pub struct ValueLocation {
 const IMM_LOWER_BOUND: i32 = -2048;
 const IMM_UPPER_BOUND: i32 = 2047;
 
-impl AsmVisitor { 
+impl<'a> AsmVisitor<'a> { 
     pub fn new() -> Self {
-        let mut reg_usage = HashMap::new();
-        for reg in RiscvReg::all_use_regs() {
-            reg_usage.insert(reg, None);
-        }
+        let reg_usage = RiscvReg::all_use_regs().into_iter().map(|reg| (reg, None)).collect();
         Self { 
-           instrs: vec![],
-           reg_usage,
-           value_location: HashMap::new(),
-           stack_top: 0,
-           stack_size: 0,
-           cycle_id: 0,
+            final_instrs: vec![],
+            instrs: vec![],
+            prologue: vec![],
+            epilogue: vec![],
+            reg_usage,
+            value_location: HashMap::new(),
+            stack_top: 0,
+            stack_size: 0,
+            cycle_id: 0,
+            function_type: FunctionNodeType::LeafFunction,
+            serve_program: None,
+            local_param_set: HashSet::new(),
+            global_var_set: HashSet::new(),
         }
     }
 
@@ -122,10 +139,14 @@ impl AsmVisitor {
         for (reg, value) in self.reg_usage.iter_mut() {
             if let Some(value) = value {
                 match func_data.dfg().value(*value).kind() {
-                    ValueKind::Alloc(_) => {
+                    ValueKind::Alloc(_) | ValueKind::Load(_) => {
                         spill_regs.insert(reg.clone());
                     }
-                    _ => {}
+                    _ => {
+                        if self.local_param_set.contains(value) {
+                            spill_regs.insert(reg.clone());
+                        }
+                    }
                 }
             }
         }
@@ -159,6 +180,14 @@ impl AsmVisitor {
         }
     }
 
+    fn spill_all_caller_reg(&mut self) {
+        for reg in RiscvReg::all_use_regs() {
+            if reg.get_reg_keeper() == RiscvRegKeeper::Caller {
+                self.spill_reg(reg.clone());
+            }
+        }
+    }
+
     fn load_value_to_reg(&mut self, value: koopa::ir::Value, reg: RiscvReg) {
         if let Some(location) = self.value_location.get_mut(&value) {
             if let Some(exist_reg) = &location.reg {
@@ -180,8 +209,41 @@ impl AsmVisitor {
         }
     }
 
+    fn store_value_to_stack(&mut self, value: koopa::ir::Value, offset: i32, transfer_reg: RiscvReg) {
+        if let Some(location) = self.value_location.get_mut(&value) {
+            if let Some(exist_reg) = &location.reg {
+                let exist_reg_clone = exist_reg.clone();
+                self.store_reg_to_stack(exist_reg_clone, offset);    
+            } else {
+                let origin_offset = location.stack_offset.unwrap();
+                if origin_offset != offset {
+                    self.load_stack_value_to_reg(origin_offset, transfer_reg.clone());
+                    self.store_reg_to_stack(transfer_reg, offset);
+                }
+            }
+        }
+    }
+
     fn add_instr(&mut self, instr: Box<dyn RiscvInstr>) {
         self.instrs.push(instr);
+    }
+
+    fn add_prologue(&mut self, instr: Box<dyn RiscvInstr>) {
+        self.prologue.push(instr);
+    }
+
+    fn add_epilogue(&mut self, instr: Box<dyn RiscvInstr>) {
+        self.epilogue.push(instr);
+    }
+
+    fn push_function_to_final_instr(&mut self) {
+        self.final_instrs.append(&mut self.prologue);
+        self.final_instrs.append(&mut self.instrs);
+        self.final_instrs.append(&mut self.epilogue);
+        self.prologue.clear();
+        self.instrs.clear();
+        self.epilogue.clear();
+        self.local_param_set.clear();
     }
 
     fn get_a_free_reg(&mut self, frozen_regs: HashSet<RiscvReg>) -> RiscvReg {
@@ -236,7 +298,7 @@ impl AsmVisitor {
 
     pub fn to_string(&self) -> String {
         let mut s = String::new();
-        for instr in &self.instrs {
+        for instr in &self.final_instrs {
             s.push_str(&instr.to_string());
             s.push_str("\n");
         }
@@ -245,15 +307,44 @@ impl AsmVisitor {
 }
 
 pub trait GenerateAsm {
-    fn generate_asm(&self, visitor: &mut AsmVisitor);
+    fn generate_asm<'a>(&'a self, visitor: &mut AsmVisitor<'a>);
 }
 
 impl GenerateAsm for koopa::ir::Program {
-    fn generate_asm(&self, visitor: &mut AsmVisitor) {
-        visitor.add_instr(Box::new(RiscvTagInstr {tag: String::from("  .text")}));
-        visitor.add_instr(Box::new(RiscvTagInstr {tag: String::from("  .globl main")}));
+    fn generate_asm<'a>(&'a self, visitor: &mut AsmVisitor<'a>) {
+        visitor.serve_program = Some(self);
+        // 全局变量
+        for global_var in self.borrow_values().iter() {
+            match global_var.1.kind() {
+                koopa::ir::ValueKind::GlobalAlloc(global_alloc) => {
+                    visitor.global_var_set.insert(*global_var.0);
+                    let global_name = &global_var.1.name().as_ref().unwrap()[1..];
+                    visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: String::from("  .data")}));
+                    visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: format!("  .globl {}", global_name)}));
+                    visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: format!("{}:", global_name)}));
+                    let init_value_data = self.borrow_value(global_alloc.init());
+                    match init_value_data.kind() {
+                        koopa::ir::ValueKind::Integer(init_num) => {
+                            visitor.final_instrs.push(Box::new(RiscvTagInstr {
+                                tag: format!("  .word {}\n", init_num.value())
+                            }));
+                        }
+                        koopa::ir::ValueKind::ZeroInit(_) => {
+                            visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: String::from("  .zero 4\n")}));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
         for &func in self.func_layout() {
-            self.func(func).generate_asm(visitor);
+            if let Some(_entry) = (*self.func(func)).layout().entry_bb() {
+                self.func(func).generate_asm(visitor);
+                visitor.final_instrs.push(Box::new(RiscvTagInstr {
+                    tag: String::new(),
+                }));
+            }
         }
     }
 }
@@ -261,9 +352,26 @@ impl GenerateAsm for koopa::ir::Program {
 impl GenerateAsm for koopa::ir::FunctionData {
     fn generate_asm(&self, visitor: &mut AsmVisitor) {
         // function prologue
+        visitor.add_prologue(Box::new(RiscvTagInstr {tag: String::from("  .text")}));
+        visitor.add_prologue(Box::new(RiscvTagInstr {tag: format!("  .globl {}", &self.name()[1..])}));
+        visitor.function_type = FunctionNodeType::LeafFunction;
+        visitor.value_location.clear();
+        visitor.stack_size = visitor.global_var_set.len() as i32 * 4;
+        visitor.stack_top = 0;
+        let mut max_funcall_len = 0;
         for (&_bb, node) in self.layout().bbs() {
             for &inst in node.insts().keys() {
                 let value_data = self.dfg().value(inst);
+                match value_data.kind() {
+                    ValueKind::Call(call) => {
+                        if visitor.function_type == FunctionNodeType::LeafFunction {
+                            visitor.function_type = FunctionNodeType::InternalFunction;
+                        }
+                        visitor.stack_size += 4 * call.args().len() as i32;
+                        max_funcall_len = max_funcall_len.max(call.args().len());
+                    }
+                    _ => {}
+                }
                 if value_data.ty().is_unit() {
                     continue;
                 } else {
@@ -271,8 +379,27 @@ impl GenerateAsm for koopa::ir::FunctionData {
                 }
             }
         }
+        visitor.stack_size += if visitor.function_type == FunctionNodeType::InternalFunction { 4 } else { 0 };
+        visitor.stack_top = 4 * 0.max(max_funcall_len as i32 - 8);
+        visitor.stack_size += visitor.stack_top;
         if visitor.stack_size % 16 != 0 {
             visitor.stack_size += 16 - visitor.stack_size % 16;
+        }
+        self.params().iter().for_each(|&para| {
+            visitor.local_param_set.insert(para);
+        });
+        for i in 0..8.min(self.params().len()) {
+            let para_reg = RiscvReg::get_param_reg_with_idx(i as u32);
+            visitor.put_a_result(self.params()[i], para_reg);
+        }
+        if self.params().len() > 8 {
+            for i in 8..self.params().len() {
+                let para_offset = visitor.stack_size + (i as i32 - 8) * 4;
+                visitor.value_location.insert(self.params()[i], ValueLocation {
+                    reg: None,
+                    stack_offset: Some(para_offset),
+                });
+            }
         }
         let mut move_sp = false;
         for (&bb, node) in self.layout().bbs() {
@@ -282,12 +409,16 @@ impl GenerateAsm for koopa::ir::FunctionData {
                 move_sp = true;
                 if visitor.stack_size > 0 {
                     visitor.set_sp_offset(-visitor.stack_size);
+                    if visitor.function_type == FunctionNodeType::InternalFunction {
+                        visitor.store_reg_to_stack(RiscvReg::RA, visitor.stack_size - 4);
+                    }
                 }
             }
             for &inst in node.insts().keys() {
                 generate_asm(inst, visitor, self);
             }
         }
+        visitor.push_function_to_final_instr();
     }
 }
 
@@ -348,9 +479,40 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
             if visitor.stack_size > 0 {
                 visitor.set_sp_offset(visitor.stack_size);
             }
+            if visitor.function_type == FunctionNodeType::InternalFunction {
+                visitor.load_stack_value_to_reg(-4, RiscvReg::RA);
+            }
             visitor.add_instr(Box::new(RiscvRetInstr{}));
             visitor.free_all_reg();
             None
+        }
+        ValueKind::Call(call) => {
+            let callee_name = visitor.serve_program.unwrap().func(call.callee()).name()[1..].to_string();
+            let call_func_params = call.args();
+            for func_param in call_func_params {
+                generate_asm(*func_param, visitor, func_data);
+            }
+            visitor.spill_all_caller_reg();
+            if call_func_params.len() > 8 {
+                for i in 8..call_func_params.len() {
+                    visitor.store_value_to_stack(call_func_params[i], (i as i32 - 8) * 4, RiscvReg::A1);
+                }
+            }
+            for i in 0..8.min(call_func_params.len()) {
+                let para_reg = RiscvReg::get_param_reg_with_idx(i as u32);
+                visitor.load_value_to_reg(call_func_params[i], para_reg.clone());
+            }
+            visitor.add_instr(Box::new(RiscvOpTagInstr {
+                op_type: RiscvOpType::Call,
+                tag: String::from(callee_name),
+            }));
+            // visitor.check_regs();
+            if visitor.serve_program.unwrap().func(call.callee()).ty().is_unit() {
+                None
+            } else {
+                visitor.put_a_result(inst, RiscvReg::A0);
+                Some(RiscvReg::A0)
+            }
         }
         ValueKind::Branch(branch) => {
             let cond_reg = generate_asm(branch.cond(), visitor, func_data).unwrap();
@@ -383,20 +545,57 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
             None
         }
         ValueKind::Load(load) => {
-            let source_reg = generate_asm(load.src(), visitor, func_data).unwrap();
-            visitor.put_a_result(load.src(), source_reg.clone());
-            Some(source_reg)
+            if visitor.global_var_set.contains(&load.src()) {
+                // 全局变量加载
+                let local_reg = visitor.get_a_free_reg(HashSet::new());
+                let global_name = visitor.serve_program.unwrap().borrow_value(load.src()).name().as_ref().unwrap()[1..].to_string();
+                visitor.add_instr(Box::new(RiscvOpRegTagInstr {
+                    op_type: RiscvOpType::La, 
+                    rs: local_reg.clone(),
+                    tag: global_name,
+                }));
+                visitor.add_instr(Box::new(RiscvLoadStoreInstr {
+                    op_type: RiscvOpType::LoadWord,
+                    rd: local_reg.clone(),
+                    rs: local_reg.clone(),
+                    imm: 0,
+                }));
+                visitor.put_a_result(inst, local_reg.clone());
+                Some(local_reg)
+            } else {
+                let source_reg = generate_asm(load.src(), visitor, func_data).unwrap();
+                visitor.spill_reg(source_reg.clone());
+                visitor.put_a_result(inst, source_reg.clone());
+                Some(source_reg)
+            }
         }
         ValueKind::Store(store) => {
             let source_reg = generate_asm(store.value(), visitor, func_data).unwrap();
-            let dest_reg = generate_asm(store.dest(), visitor, func_data).unwrap();
-            visitor.add_instr(Box::new(RiscvOpRegRegInstr{
-                op_type: RiscvOpType::Move,
-                reg1: dest_reg.clone(),
-                reg2: source_reg.clone(),
-            }));
-            visitor.put_a_result(store.dest(), dest_reg.clone());
-            Some(dest_reg)
+            if visitor.global_var_set.contains(&store.dest()) {
+                // 全局变量保存 
+                let global_name = visitor.serve_program.unwrap().borrow_value(store.dest()).name().as_ref().unwrap()[1..].to_string();
+                visitor.add_instr(Box::new(RiscvOpRegTagInstr {
+                    op_type: RiscvOpType::La, 
+                    rs: RiscvReg::T0,
+                    tag: global_name,
+                }));
+                visitor.add_instr(Box::new(RiscvLoadStoreInstr {
+                    op_type: RiscvOpType::StoreWord, 
+                    rs: RiscvReg::T0,
+                    rd: source_reg,
+                    imm: 0,   
+                }));
+                None
+            } else {
+                let dest_reg = generate_asm(store.dest(), visitor, func_data).unwrap();
+                visitor.add_instr(Box::new(RiscvOpRegRegInstr{
+                    op_type: RiscvOpType::Move,
+                    reg1: dest_reg.clone(),
+                    reg2: source_reg.clone(),
+                }));
+                visitor.put_a_result(store.dest(), dest_reg.clone());
+                Some(dest_reg)
+            }
         }
         ValueKind::Binary(bin) => {
             match bin.op() {

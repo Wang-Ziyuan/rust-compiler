@@ -4,6 +4,7 @@ use std::io::{Result, Write};
 
 use crate::command_line_args::{CommandLineArgs, CompilerMode};
 
+mod sysy_decl;
 pub mod ast;
 use crate::ast::GenerateIR;
 

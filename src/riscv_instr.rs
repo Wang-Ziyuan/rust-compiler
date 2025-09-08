@@ -18,7 +18,7 @@ pub struct RiscvRetInstr { }
 
 impl RiscvInstr for RiscvRetInstr {
     fn to_string(&self) -> String {
-        " ret".to_string()
+        "  ret".to_string()
     }
 }
 
@@ -27,8 +27,10 @@ pub enum RiscvOpType {
     Addi,
     And,
     Bnez,
+    Call,
     Div,
     Jump,
+    La,
     LoadImm,
     LoadWord,
     Mod,
@@ -50,8 +52,10 @@ impl fmt::Display for RiscvOpType {
             RiscvOpType::Addi => write!(f, "addi"),
             RiscvOpType::And => write!(f, "and"),
             RiscvOpType::Bnez => write!(f, "bnez"),
+            RiscvOpType::Call => write!(f, "call"),
             RiscvOpType::Div => write!(f, "div"),
             RiscvOpType::Jump => write!(f, "j"),
+            RiscvOpType::La => write!(f, "la"),
             RiscvOpType::LoadImm => write!(f, "li"),
             RiscvOpType::LoadWord => write!(f, "lw"),
             RiscvOpType::Mod => write!(f, "rem"),
@@ -73,12 +77,23 @@ pub enum RiscvReg {
     A0 = 0, A1, A2, A3, A4, A5, A6, A7,
     T0, T1, T2, T3, T4, T5, T6,
 
-    X0, SP,
+    X0, SP, RA, FP,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum RiscvRegKeeper {
+    Caller,  // 调用者
+    Callee,  // 被调用者
+    None,
 }
 
 static ALL_USE_REGS: [RiscvReg; 14] = [
     RiscvReg::A0, RiscvReg::A1, RiscvReg::A2, RiscvReg::A3, RiscvReg::A4, RiscvReg::A5, RiscvReg::A6, RiscvReg::A7,
     RiscvReg::T1, RiscvReg::T2, RiscvReg::T3, RiscvReg::T4, RiscvReg::T5, RiscvReg::T6,
+];
+
+static PARAM_REGS: [RiscvReg; 8] = [
+    RiscvReg::A0, RiscvReg::A1, RiscvReg::A2, RiscvReg::A3, RiscvReg::A4, RiscvReg::A5, RiscvReg::A6, RiscvReg::A7,
 ];
 
 impl RiscvReg {
@@ -88,6 +103,22 @@ impl RiscvReg {
 
     pub fn get_reg_with_idx(idx: u32) -> RiscvReg {
         ALL_USE_REGS[idx as usize].clone()
+    }
+
+    pub fn get_param_reg_with_idx(idx: u32) -> RiscvReg {
+        PARAM_REGS[idx as usize].clone()
+    }
+
+    pub fn get_reg_keeper(&self) -> RiscvRegKeeper { 
+        match self {
+            RiscvReg::A0 | RiscvReg::A1 | RiscvReg::A2 | RiscvReg::A3 | RiscvReg::A4 | RiscvReg::A5 | RiscvReg::A6 | RiscvReg::A7 => RiscvRegKeeper::Caller,
+            RiscvReg::T1 | RiscvReg::T2 | RiscvReg::T3 | RiscvReg::T4 | RiscvReg::T5 | RiscvReg::T6 => RiscvRegKeeper::Caller,
+            RiscvReg::T0 => RiscvRegKeeper::Caller,
+            RiscvReg::X0 => RiscvRegKeeper::None, 
+            RiscvReg::SP => RiscvRegKeeper::Callee,
+            RiscvReg::RA => RiscvRegKeeper::Caller,
+            RiscvReg::FP => RiscvRegKeeper::Callee,
+        }
     }
 }
 
@@ -111,6 +142,8 @@ impl fmt::Display for RiscvReg {
             RiscvReg::T6 => write!(f, "t6"),
             RiscvReg::X0 => write!(f, "x0"),
             RiscvReg::SP => write!(f, "sp"),
+            RiscvReg::RA => write!(f, "ra"),
+            RiscvReg::FP => write!(f, "fp"),
         }
     }
 }
@@ -123,7 +156,7 @@ pub struct RiscvOpRegImmInstr {
 
 impl RiscvInstr for RiscvOpRegImmInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}", self.op_type, self.reg, self.imm)
+        format!("  {} {}, {}", self.op_type, self.reg, self.imm)
     }
 }
 
@@ -135,7 +168,7 @@ pub struct RiscvOpRegRegInstr {
 
 impl RiscvInstr for RiscvOpRegRegInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}", self.op_type, self.reg1, self.reg2)
+        format!("  {} {}, {}", self.op_type, self.reg1, self.reg2)
     }
 }
 
@@ -148,7 +181,7 @@ pub struct RiscvOpRegRegRegInstr {
 
 impl RiscvInstr for RiscvOpRegRegRegInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}, {}", self.op_type, self.rd, self.rs1, self.rs2)
+        format!("  {} {}, {}, {}", self.op_type, self.rd, self.rs1, self.rs2)
     }
 }
 
@@ -161,7 +194,7 @@ pub struct RiscvLoadStoreInstr {
 
 impl RiscvInstr for RiscvLoadStoreInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}({})", self.op_type, self.rd, self.imm, self.rs)
+        format!("  {} {}, {}({})", self.op_type, self.rd, self.imm, self.rs)
     }
 }
 
@@ -174,7 +207,7 @@ pub struct RiscvOpRegRegImmInstr {
 
 impl RiscvInstr for RiscvOpRegRegImmInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}, {}", self.op_type, self.rd, self.rs, self.imm)
+        format!("  {} {}, {}, {}", self.op_type, self.rd, self.rs, self.imm)
     }
 }
 
@@ -186,7 +219,7 @@ pub struct RiscvOpRegTagInstr {
 
 impl RiscvInstr for RiscvOpRegTagInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}, {}", self.op_type, self.rs, self.tag)
+        format!("  {} {}, {}", self.op_type, self.rs, self.tag)
     }
 }
 
@@ -197,6 +230,6 @@ pub struct RiscvOpTagInstr {
 
 impl RiscvInstr for RiscvOpTagInstr {
     fn to_string(&self) -> String {
-        format!(" {} {}", self.op_type, self.tag)
+        format!("  {} {}", self.op_type, self.tag)
     }
 }
