@@ -36,6 +36,7 @@ fn main() -> Result<()> {
       file.write_all(text_form_ir.as_bytes())?;
     }
     CompilerMode::Riscv => {
+      koopa::ir::Type::set_ptr_size(asm::PTR_SIZE);
       let mut visitor: asm::AsmVisitor = asm::AsmVisitor::new();
       program.generate_asm(&mut visitor);
       let riscv_asm = visitor.to_string();

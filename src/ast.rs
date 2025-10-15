@@ -75,11 +75,13 @@ pub struct ConstDecl {
 pub struct ConstDef {
     pub ident: String,
     pub const_init_val: ConstInitVal,
+    pub array_size_expr: Option<Box<ConstExpr>>,
 }
 
 #[derive(Debug)]
-pub struct ConstInitVal {
-    pub const_expr: Box<ConstExpr>,
+pub enum ConstInitVal {
+    SingleConstExpr(Box<ConstExpr>),
+    ArrayConstExpr(Vec<Box<ConstExpr>>),
 }
 
 #[derive(Debug)]
@@ -95,13 +97,14 @@ pub struct VarDecl {
 
 #[derive(Debug)]
 pub enum VarDef {
-    Ident(String),
-    IdentWithInit(String, InitVal), 
+    Ident(String, Option<Box<ConstExpr>>),
+    IdentWithInit(String, InitVal, Option<Box<ConstExpr>>), 
 }
 
 #[derive(Debug)]
-pub struct InitVal {
-    pub expr: Box<Expr>,
+pub enum InitVal {
+    SingleExpr(Box<Expr>),
+    ArrayExpr(Vec<Box<Expr>>),
 }
 
 #[derive(Debug)]
@@ -125,6 +128,7 @@ pub struct Expr {
 #[derive(Debug)]
 pub struct LVal {
     pub ident: String,
+    pub array_index_expr: Option<Box<Expr>>,
 }
 
 #[derive(Debug)]
@@ -277,11 +281,13 @@ struct FunctionInfo {
 struct AstVisitor {
     pub var_table: Vec<HashMap<String, VarTableItem>>,
     pub variable_koopa_table: Vec<HashMap<String, koopa::ir::Value>>,
+    pub array_table: Vec<HashMap<String, ArrayTableItem>>,
     pub table_index: usize,
     pub basic_block_cnt: u32,
     pub loop_table: Vec<LoopInfo>,
     pub global_func_table: HashMap<String, FunctionInfo>,
     pub global_var_table: HashMap<String, VarTableItem>,
+    pub global_array_table: HashMap<String, ArrayTableItem>,
     pub global_variable_koopa_table: HashMap<String, koopa::ir::Value>,
 }
 
@@ -290,11 +296,13 @@ impl AstVisitor {
         AstVisitor {
             var_table: Vec::new(),
             variable_koopa_table: Vec::new(),
+            array_table: Vec::new(),
             table_index: 0,
             basic_block_cnt: 0,
             loop_table: Vec::new(),
             global_func_table: HashMap::new(),
             global_var_table: HashMap::new(),
+            global_array_table: HashMap::new(),
             global_variable_koopa_table: HashMap::new(),
         }
     }
@@ -302,6 +310,7 @@ impl AstVisitor {
     fn local_clear(&mut self) {
         self.var_table.clear();
         self.variable_koopa_table.clear();
+        self.array_table.clear();
         self.table_index = 0;
         self.basic_block_cnt = 0;
         self.loop_table.clear();
@@ -323,12 +332,14 @@ impl AstVisitor {
     fn enter_block(&mut self) {
         self.table_index += 1;
         self.var_table.push(HashMap::new());
+        self.array_table.push(HashMap::new());
         self.variable_koopa_table.push(HashMap::new());
     }
 
     fn exit_block(&mut self) {
         self.table_index -= 1;
         self.var_table.pop();
+        self.array_table.pop();
         self.variable_koopa_table.pop();
     }
 
@@ -388,6 +399,14 @@ impl AstVisitor {
         }
     }
 
+    fn add_array_value(&mut self, ident: &str, array_nums: Vec<i32>, value_type: VType, block_tag: Option<usize>) {
+        if let Some(block_index) = block_tag {
+            self.array_table[block_index].insert(ident.to_string(), ArrayTableItem { value_type, array_nums });
+        } else {
+            self.array_table[self.table_index - 1].insert(ident.to_string(), ArrayTableItem { value_type, array_nums });
+        }
+    }
+
     fn def_var(&mut self, ident: &str) {
         self.add_var_value(ident, -1, VType::VarValUninit, None);
     }
@@ -416,6 +435,11 @@ impl AstVisitor {
 struct VarTableItem {
     pub value_type: VType,
     pub num: i32,
+}
+
+struct ArrayTableItem {
+    pub value_type: VType,
+    pub array_nums: Vec<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -450,8 +474,37 @@ impl GenerateIR for CompUnit {
                 Decl::ConstDecl(const_decl) => {
                     for const_def in &const_decl.const_defs {
                         let const_var_name = const_def.ident.clone();
-                        let const_var_value = const_def.const_init_val.const_expr.compute_expr_val(&mut visitor);
-                        visitor.global_var_table.insert(const_var_name, VarTableItem { value_type: VType::ConstVal, num: const_var_value });
+                        if let Some(array_size_expr) = &const_def.array_size_expr {
+                            let array_size = array_size_expr.compute_expr_val(&mut visitor) as usize;
+                            match &const_def.const_init_val {
+                                ConstInitVal::SingleConstExpr(_) => {
+                                    panic!("use expr to init global const array");
+                                }
+                                ConstInitVal::ArrayConstExpr(array_expr_vec) => {
+                                    let mut array_nums = vec![0; array_size];
+                                    for (i, expr) in array_expr_vec.iter().enumerate() {
+                                        array_nums[i] = expr.compute_expr_val(&mut visitor);
+                                    }
+                                    visitor.global_array_table.insert(const_var_name.clone(), ArrayTableItem { value_type: VType::ConstVal, array_nums: array_nums.clone() });
+                                    let array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| program.new_value().integer(*num)).collect();
+                                    let array_elems_value = program.new_value().aggregate(array_elems);
+                                    let const_var_value = program.new_value().global_alloc(array_elems_value);
+                                    visitor.global_variable_koopa_table.insert(const_var_name.clone(), const_var_value);
+                                    program.set_value_name(const_var_value, Some(format!("@{}", const_var_name)));
+                                }
+                            }
+                        } else {
+                            match &const_def.const_init_val {
+                                ConstInitVal::SingleConstExpr(const_expr) => {
+                                    let const_var_value = const_expr.compute_expr_val(&mut visitor);
+                                    visitor.global_var_table.insert(const_var_name, VarTableItem { value_type: VType::ConstVal, num: const_var_value });
+                                }
+                                ConstInitVal::ArrayConstExpr(_) => {
+                                    panic!("use array expr to init global const variable");
+                                }
+                            }
+                            
+                        }
                     }
                 }
                 Decl::VarDecl(var_decl) => {
@@ -460,16 +513,41 @@ impl GenerateIR for CompUnit {
                         let var_value;
                         let var_name;
                         match var_def {
-                            VarDef::Ident(ident) => {
+                            VarDef::Ident(ident, const_expr_option) => {
                                 var_name = ident.clone();
-                                visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: 0 });
-                                var_value = program.new_value().zero_init(basic_type.clone());
+                                if let Some(const_expr) = const_expr_option {
+                                    let array_size = const_expr.compute_expr_val(&mut visitor) as usize;            
+                                    visitor.global_array_table.insert(ident.clone(), ArrayTableItem { value_type: VType::VarVal, array_nums: vec![0; array_size] });
+                                    var_value = program.new_value().zero_init(Type::get_array(basic_type.clone(), array_size));
+                                } else {
+                                    visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: 0 });
+                                    var_value = program.new_value().zero_init(basic_type.clone());
+                                }
                             }
-                            VarDef::IdentWithInit(ident, init_val) => {
+                            VarDef::IdentWithInit(ident, init_val, const_expr_option) => {
                                 var_name = ident.clone();
-                                let init_value = init_val.expr.compute_expr_val(&mut visitor);
-                                visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: init_value });
-                                var_value = program.new_value().integer(init_value);
+                                if let Some(const_expr) = const_expr_option {
+                                    if let InitVal::ArrayExpr(array_expr_vec) = init_val {
+                                        let array_size = const_expr.compute_expr_val(&mut visitor) as usize;
+                                        let mut array_nums = vec![0; array_size];
+                                        for (i, expr) in array_expr_vec.iter().enumerate() {
+                                            array_nums[i] = expr.compute_expr_val(&mut visitor);
+                                        }
+                                        visitor.global_array_table.insert(ident.clone(), ArrayTableItem { value_type: VType::VarVal, array_nums: array_nums.clone() });
+                                        let array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| program.new_value().integer(*num)).collect();
+                                        var_value = program.new_value().aggregate(array_elems);
+                                    } else {
+                                        panic!("use expr to init global array");
+                                    }
+                                } else {
+                                    if let InitVal::SingleExpr(init_expr) = init_val {
+                                        let init_value = init_expr.compute_expr_val(&mut visitor);
+                                        visitor.global_var_table.insert(ident.clone(), VarTableItem { value_type: VType::VarVal, num: init_value });
+                                        var_value = program.new_value().integer(init_value);
+                                    } else {
+                                        panic!("use array expr to init global var");
+                                    }
+                                }
                             }
                         }
                         let global_value = program.new_value().global_alloc(var_value);
@@ -559,8 +637,32 @@ fn generate_ir_const_decl(const_decl: &ConstDecl, func_data: &mut FunctionData, 
 
 fn generate_ir_const_def(const_def: &ConstDef, _func_data: &mut FunctionData, _basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
     let const_var_name = const_def.ident.clone();
-    let const_var_value = const_def.const_init_val.const_expr.compute_expr_val(visitor);
-    visitor.add_var_value(&const_var_name, const_var_value, VType::ConstVal, None);
+    if let Some(array_size_expr) = &const_def.array_size_expr {
+        match &const_def.const_init_val {
+            ConstInitVal::SingleConstExpr(_) => {
+                panic!("use expr to init const array");
+            }
+            ConstInitVal::ArrayConstExpr(array_expr_vec) => {
+                let array_size = array_size_expr.compute_expr_val(visitor) as usize;
+                let mut array_nums = vec![0; array_size];
+                for (i, expr) in array_expr_vec.iter().enumerate() {
+                    array_nums[i] = expr.compute_expr_val(visitor);
+                }
+                visitor.add_array_value(&const_var_name, array_nums, VType::ConstVal, None);
+            }
+        }
+    } else {
+        match &const_def.const_init_val {
+            ConstInitVal::SingleConstExpr(const_expr) => {          
+                let const_var_value = const_expr.compute_expr_val(visitor);
+                visitor.add_var_value(&const_var_name, const_var_value, VType::ConstVal, None);
+            }
+            ConstInitVal::ArrayConstExpr(_) => {
+                panic!("use array expr to init const variable");
+            }
+        }
+        
+    }
 }
 
 fn generate_ir_var_decl(var_decl: &VarDecl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
@@ -574,20 +676,51 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor,
     basic_type: koopa::ir::Type) {
     match var_def {
-        VarDef::Ident(ident) => {
-            visitor.def_var(ident);
-            let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
-            add_instr(func_data, basic_block, def_value);
-            visitor.combine_var_koopa_value(ident, def_value);
+        VarDef::Ident(ident, const_expr_option) => {
+            if let Some(const_expr) = const_expr_option {
+                let array_size = const_expr.compute_expr_val(visitor) as usize;
+                visitor.add_array_value(ident, vec![0; array_size], VType::VarValUninit, None);
+                let def_value = func_data.dfg_mut().new_value().alloc(Type::get_array(basic_type.clone(), array_size));
+                add_instr(func_data, basic_block, def_value);
+                visitor.combine_var_koopa_value(ident, def_value);
+            } else {
+                visitor.def_var(ident);
+                let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
+                add_instr(func_data, basic_block, def_value);
+                visitor.combine_var_koopa_value(ident, def_value);
+            }
         }
-        VarDef::IdentWithInit(ident, init_val) => {
-            let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
-            add_instr(func_data, basic_block, def_value);
-            let init_value = generate_ir_expr(&init_val.expr, func_data, basic_block, visitor).unwrap();
-            let store_value = func_data.dfg_mut().new_value().store(init_value, def_value);
-            add_instr(func_data, basic_block, store_value);
-            visitor.add_var_value(ident, -1, VType::VarVal, None);
-            visitor.combine_var_koopa_value(ident, def_value);
+        VarDef::IdentWithInit(ident, init_val, const_expr_option) => {
+            if let Some(const_expr) = const_expr_option {
+                if let InitVal::ArrayExpr(array_expr_vec) = init_val {
+                    let array_size = const_expr.compute_expr_val(visitor) as usize;
+                    let mut array_elems: Vec<koopa::ir::Value> = array_expr_vec.iter().map(|expr| generate_ir_expr(expr, func_data, basic_block, visitor).unwrap()).collect();
+                    if array_elems.len() < array_size {
+                        array_elems.resize(array_size, func_data.dfg_mut().new_value().integer(0));
+                    }
+                    let array_elems_value = func_data.dfg_mut().new_value().aggregate(array_elems);
+                    let def_value = func_data.dfg_mut().new_value().alloc(Type::get_array(basic_type.clone(), array_size));
+                    add_instr(func_data, basic_block, def_value);
+                    let store_value = func_data.dfg_mut().new_value().store(array_elems_value, def_value);
+                    add_instr(func_data, basic_block, store_value);
+                    visitor.add_array_value(ident, vec![0; array_size], VType::VarVal, None);
+                    visitor.combine_var_koopa_value(ident, def_value);
+                } else {
+                    panic!("use expr to init array");
+                }
+            } else {
+                if let InitVal::SingleExpr(init_expr) = init_val {
+                    let def_value = func_data.dfg_mut().new_value().alloc(basic_type);
+                    add_instr(func_data, basic_block, def_value);
+                    let init_value = generate_ir_expr(&init_expr, func_data, basic_block, visitor).unwrap();
+                    let store_value = func_data.dfg_mut().new_value().store(init_value, def_value);
+                    add_instr(func_data, basic_block, store_value);
+                    visitor.add_var_value(ident, -1, VType::VarVal, None);
+                    visitor.combine_var_koopa_value(ident, def_value);
+                } else {
+                    panic!("use array expr to init var");
+                }
+            }
         }
     }
 }
@@ -603,9 +736,18 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
         }
         Stmt::AssignStmt(lval, expr) => {
             let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
-            let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
-            let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
-            add_instr(func_data, basic_block, assign);
+            if let Some(index_expr) = &lval.array_index_expr {
+                let index_expr_value = generate_ir_expr(index_expr, func_data, basic_block, visitor).unwrap();
+                let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
+                let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(lval_value, index_expr_value);
+                add_instr(func_data, basic_block, array_elem_value);
+                let assign = func_data.dfg_mut().new_value().store(expr_value, array_elem_value);
+                add_instr(func_data, basic_block, assign);
+            } else {
+                let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
+                let assign = func_data.dfg_mut().new_value().store(expr_value, lval_value);
+                add_instr(func_data, basic_block, assign);
+            }
             None
         }
         Stmt::EmptyStmt => { None }
@@ -889,30 +1031,42 @@ fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut Function
             Some(func_data.dfg_mut().new_value().integer(*num))
         }
         PrimaryExpr::LVal(l_val) => {
-            match visitor.get_var_type(l_val.ident.as_str()) {
-                Some(VType::ConstVal) => {
-                    let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
-                    Some(func_data.dfg_mut().new_value().integer(l_val_value))
-                }
-                Some(VType::VarVal) | Some(VType::VarValUninit) => {
-                    let (source_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
-                    if block_index >= visitor.table_index {
-                        // 全局变量
-                        let load_value = func_data.dfg_mut().new_value().load(source_value);
-                        add_instr(func_data, basic_block, load_value);
-                        Some(load_value)
-                    } else {
-                        match func_data.dfg().value(source_value).ty().kind() {
-                            koopa::ir::TypeKind::Pointer(_) => {
-                                let load_value = func_data.dfg_mut().new_value().load(source_value);
-                                add_instr(func_data, basic_block, load_value);
-                                Some(load_value)
-                            } 
-                            _ => Some(source_value)
+            if let Some(array_index_expr) = &l_val.array_index_expr {
+                // 数组
+                let array_index_value = generate_ir_expr(&array_index_expr, func_data, basic_block, visitor).unwrap();
+                let (l_val, _block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+                let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(l_val, array_index_value);
+                add_instr(func_data, basic_block, array_elem_value);  
+                let array_num_value = func_data.dfg_mut().new_value().load(array_elem_value);
+                add_instr(func_data, basic_block, array_num_value);
+                Some(array_num_value)
+            } else {
+                // 变量
+                match visitor.get_var_type(l_val.ident.as_str()) {
+                    Some(VType::ConstVal) => {
+                        let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
+                        Some(func_data.dfg_mut().new_value().integer(l_val_value))
+                    }
+                    Some(VType::VarVal) | Some(VType::VarValUninit) => {
+                        let (source_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+                        if block_index >= visitor.table_index {
+                            // 全局变量
+                            let load_value = func_data.dfg_mut().new_value().load(source_value);
+                            add_instr(func_data, basic_block, load_value);
+                            Some(load_value)
+                        } else {
+                            match func_data.dfg().value(source_value).ty().kind() {
+                                koopa::ir::TypeKind::Pointer(_) => {
+                                    let load_value = func_data.dfg_mut().new_value().load(source_value);
+                                    add_instr(func_data, basic_block, load_value);
+                                    Some(load_value)
+                                } 
+                                _ => Some(source_value)
+                            }
                         }
                     }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
             }
         }
     }
