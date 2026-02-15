@@ -85,19 +85,25 @@ ConstDecl: ConstDecl = {
 }
 
 ConstDef : ConstDef = {
-  <ident: Ident> "=" <const_init_val: ConstInitVal> => ConstDef { ident, const_init_val, array_size_expr: None },
-  <ident: Ident> "[" <const_expr: ConstExpr> "]" "=" <const_init_val: ConstInitVal> => ConstDef { ident, const_init_val, array_size_expr: Some(const_expr) },
+  <ident: Ident> "=" <const_init_val: ConstInitVal> => ConstDef { ident, const_init_val, array_size_exprs: vec![] },
+  <ident: Ident> "[" <first: ConstExpr> "]" <rest: ("[" ConstExpr "]")*> "=" <const_init_val: ConstInitVal> => {
+    let mut array_size_exprs = vec![first];
+    for (_, const_expr, _) in rest {
+      array_size_exprs.push(const_expr);
+    }
+    ConstDef { ident, const_init_val, array_size_exprs }
+  },
 }
 
 ConstInitVal : ConstInitVal = {
   <const_expr : ConstExpr> => ConstInitVal::SingleConstExpr(<>),
-  "{" "}" => ConstInitVal::ArrayConstExpr(vec![]),
-  "{" <first: ConstExpr> <rest: ("," ConstExpr)*> "}" => {
-    let mut const_exprs = vec![first];
-    for (_, const_expr) in rest {
-      const_exprs.push(const_expr);
+  "{" "}" => ConstInitVal::ArrayConstInitVals(vec![]),
+  "{" <first: ConstInitVal> <rest: ("," ConstInitVal)*> "}" => {
+    let mut const_init_vals = vec![Box::new(first)];
+    for (_, const_init_val) in rest {
+      const_init_vals.push(Box::new(const_init_val));
     }
-    ConstInitVal::ArrayConstExpr(const_exprs)
+    ConstInitVal::ArrayConstInitVals(const_init_vals)
   }
 }
 
@@ -119,21 +125,33 @@ VarDecl : VarDecl = {
 }
 
 VarDef : VarDef = {
-  <ident: Ident> => VarDef::Ident(ident, None),
-  <ident: Ident> "=" <init_val:InitVal> => VarDef::IdentWithInit(ident, init_val, None),
-  <ident: Ident> "[" <const_expr: ConstExpr> "]" => VarDef::Ident(ident, Some(const_expr)),
-  <ident: Ident> "[" <const_expr: ConstExpr> "]" "=" <init_val:InitVal> => VarDef::IdentWithInit(ident, init_val, Some(const_expr)),
+  <ident: Ident> => VarDef::Ident(ident, vec![]),
+  <ident: Ident> "=" <init_val:InitVal> => VarDef::IdentWithInit(ident, init_val, vec![]),
+  <ident: Ident> "[" <first: ConstExpr> "]" <rest: ("[" ConstExpr "]")*> => {
+    let mut array_size_exprs = vec![first];
+    for (_, const_expr, _) in rest {
+      array_size_exprs.push(const_expr);
+    }
+    VarDef::Ident(ident, array_size_exprs)
+  },
+  <ident: Ident> "[" <first: ConstExpr> "]" <rest: ("[" ConstExpr "]")*> "=" <init_val:InitVal> => {
+    let mut array_size_exprs = vec![first];
+    for (_, const_expr, _) in rest {
+      array_size_exprs.push(const_expr);
+    }
+    VarDef::IdentWithInit(ident, init_val, array_size_exprs)
+  },
 }
 
 InitVal : InitVal = {
   <expr: Expr> => InitVal::SingleExpr(expr),
-  "{" "}" => InitVal::ArrayExpr(vec![]),
-  "{" <first: Expr> <rest: ("," Expr)*> "}" => {
-    let mut exprs = vec![first];
+  "{" "}" => InitVal::ArrayInitVals(vec![]),
+  "{" <first: InitVal> <rest: ("," InitVal)*> "}" => {
+    let mut init_vals = vec![Box::new(first)];
     for (_, expr) in rest {
-      exprs.push(expr);
+      init_vals.push(Box::new(expr));
     }
-    InitVal::ArrayExpr(exprs)
+    InitVal::ArrayInitVals(init_vals)
   }
 }
 
@@ -173,8 +191,14 @@ PrimaryExpr : Box<PrimaryExpr> = {
 }
 
 LVal : LVal = {
-  <ident: Ident> => LVal { ident, array_index_expr: None },
-  <ident: Ident> "[" <expr: Expr> "]" => LVal { ident, array_index_expr: Some(expr) },
+  <ident: Ident> => LVal { ident, array_index_exprs: vec![] },
+  <ident: Ident> "[" <first: Expr> "]" <rest: ("[" Expr "]")*> => {
+    let mut array_index_exprs = vec![first];
+    for (_, expr, _) in rest {
+      array_index_exprs.push(expr);
+    }
+    LVal { ident, array_index_exprs }
+  },
 }
 
 UnaryExpr : Box<UnaryExpr> = {
