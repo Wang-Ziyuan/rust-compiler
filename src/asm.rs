@@ -209,6 +209,13 @@ impl<'a> AsmVisitor<'a> {
                 self.load_stack_value_to_reg(stack_offset, reg.clone());
             }
             self.put_a_result(value, reg.clone());
+        } else {
+            // 特判，0的情况
+            self.add_instr(Box::new(RiscvOpRegRegInstr {
+                op_type: RiscvOpType::Move,
+                reg1: reg.clone(),
+                reg2: RiscvReg::X0,
+            }));
         }
     }
 
@@ -304,8 +311,15 @@ impl<'a> AsmVisitor<'a> {
         self.reg_usage.insert(choose_reg.clone(), Some(value));
         self.value_location.insert(value, ValueLocation {
             reg: Some(choose_reg.clone()),
-            stack_offset: Some(self.stack_top),
+            stack_offset: None,
         });
+        // 地址赋值
+        self.add_instr(Box::new(RiscvOpRegRegImmInstr {
+            op_type: RiscvOpType::Addi,
+            rd: choose_reg.clone(),
+            rs: RiscvReg::SP,
+            imm: self.stack_top,
+        }));
         self.stack_top += stack_size as i32;
         choose_reg
     }
@@ -348,16 +362,29 @@ impl GenerateAsm for koopa::ir::Program {
                             visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: format!("  .zero {}\n", pointer_size)}));
                         }
                         koopa::ir::ValueKind::Aggregate(aggregate_value) => {
-                            for elem in aggregate_value.elems() {
-                                let elem_data = self.borrow_value(*elem);
+                            let mut int_vec: Vec<i32> = Vec::new();
+                            let mut value_stack: Vec<koopa::ir::Value> = Vec::new();
+                            for elem in aggregate_value.elems().iter().rev() {
+                                value_stack.push(*elem);
+                            }
+                            while let Some(top_value) = value_stack.pop() {
+                                let elem_data = self.borrow_value(top_value);
                                 match elem_data.kind() {
                                     koopa::ir::ValueKind::Integer(int) => {
-                                        visitor.final_instrs.push(Box::new(RiscvTagInstr {
-                                            tag: format!("  .word {}", int.value()),
-                                        }))
+                                        int_vec.push(int.value());
+                                    }
+                                    koopa::ir::ValueKind::Aggregate(inner_aggregate) => {
+                                        for inner_elem in inner_aggregate.elems().iter().rev() {
+                                            value_stack.push(*inner_elem);
+                                        }
                                     }
                                     _ => { panic!("not support aggregate value yet") }
                                 }
+                            }
+                            for int in int_vec {
+                                visitor.final_instrs.push(Box::new(RiscvTagInstr {
+                                    tag: format!("  .word {}", int),
+                                }));
                             }
                             visitor.final_instrs.push(Box::new(RiscvTagInstr {tag: String::new()}));
                         }
@@ -401,10 +428,12 @@ impl GenerateAsm for koopa::ir::FunctionData {
                     }
                     _ => {}
                 }
-                if value_data.ty().is_unit() {
-                    continue;
-                } else {
-                    visitor.stack_size += value_data.ty().size() as i32;
+                visitor.stack_size += value_data.ty().size() as i32;
+                match value_data.ty().kind() {
+                    koopa::ir::TypeKind::Pointer(pointer_inner) => {
+                        visitor.stack_size += pointer_inner.size() as i32;
+                    }
+                    _ => { }
                 }
             }
         }
@@ -456,7 +485,7 @@ fn get_bb_tag(func_data: &koopa::ir::FunctionData ,block_id: koopa::ir::BasicBlo
     if bb_name == "%entry" {
         String::from(&func_data.name()[1..])
     } else {
-        String::from(&bb_name[1..])
+        format!("{}_{}",&func_data.name()[1..], String::from(&bb_name[1..]))
     }
 }
 
@@ -569,24 +598,27 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
             None
         }
         ValueKind::Alloc(_alloc) => {
-            match value_data.ty().kind() {
-                TypeKind::Pointer(_) => {
-                    // 变量声明
-                    let init_reg = visitor.get_a_free_reg(HashSet::new());
-                    visitor.put_a_result(inst, init_reg);
+            if let TypeKind::Pointer(pointer_inner) = value_data.ty().kind() {
+                match pointer_inner.kind() {
+                    TypeKind::Int32 => {
+                        // 变量声明
+                        let init_reg = visitor.get_a_free_reg(HashSet::new());
+                        visitor.put_a_result(inst, init_reg);
+                    } 
+                    TypeKind::Array(_base_type, _len ) => {
+                        // 数组声明
+                        let stack_size = pointer_inner.size();
+                        visitor.alloc_array(inst, stack_size);
+                    }
+                    _ => { panic!("alloc type not support yet") }
                 }
-                TypeKind::Array(_base_type, _len) => {
-                    // 数组声明
-                    let stack_size = value_data.ty().size();
-                    visitor.alloc_array(inst, stack_size);
-                }
-                _ => { panic!("alloc type not support yet") }
             }
             None
         }
         ValueKind::GetElemPtr(get_elem_ptr) => {
             let index_reg = generate_asm(get_elem_ptr.index(), visitor, func_data).unwrap(); 
-            let base_reg = if visitor.global_var_set.contains(&get_elem_ptr.src()) {
+            let is_global_array = visitor.global_var_set.contains(&get_elem_ptr.src());
+            let base_reg = if is_global_array {
                 let local_reg = visitor.get_a_free_reg(HashSet::from([index_reg.clone()]));
                 let global_name = visitor.serve_program.unwrap().borrow_value(get_elem_ptr.src()).name().as_ref().unwrap()[1..].to_string();
                 visitor.add_instr(Box::new(RiscvOpRegTagInstr {
@@ -597,33 +629,70 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 local_reg.clone()
             } else {
                 generate_asm(get_elem_ptr.src(), visitor, func_data).unwrap()
+            }; 
+            let src_value_kind = if is_global_array {
+                visitor.serve_program.unwrap().borrow_value(get_elem_ptr.src()).ty().kind().clone()
+            } else {
+                func_data.dfg().value(get_elem_ptr.src()).ty().kind().clone()
             };
-            match PTR_SIZE {
-                // 移位优化
-                4 => {
-                    visitor.add_instr(Box::new(RiscvOpRegRegImmInstr {
-                        op_type: RiscvOpType::Slli,
-                        rd: RiscvReg::T0,
-                        rs: index_reg,
-                        imm: 2,
-                    }));
-                }
-                8 => {
-                    visitor.add_instr(Box::new(RiscvOpRegRegImmInstr {
-                        op_type: RiscvOpType::Slli,
-                        rd: RiscvReg::T0,
-                        rs: index_reg,
-                        imm: 3,
-                    }));
-                }
-                _ => { panic!("not support pointer size yet") }
-            }
-            let result_reg = visitor.get_a_free_reg(HashSet::from([base_reg.clone()]));
+            let base_size = match src_value_kind {
+                koopa::ir::TypeKind::Pointer(pointer_inner) => {
+                    match pointer_inner.kind() {
+                        TypeKind::Array(inner_type, _ ) => {
+                            inner_type.size()
+                        }
+                        _ => { panic!("bad element type") }
+                    }
+                } 
+                _ => { panic!("bad GetElemPtr") }
+            };
+            visitor.add_instr(Box::new(RiscvOpRegImmInstr {
+                op_type: RiscvOpType::LoadImm,
+                reg: RiscvReg::T0,
+                imm: base_size as i32,
+            }));
+            visitor.add_instr(Box::new(RiscvOpRegRegRegInstr {
+                op_type: RiscvOpType::Mul,
+                rd: index_reg.clone(),
+                rs1: index_reg.clone(),
+                rs2: RiscvReg::T0,
+            }));
+            let result_reg = visitor.get_a_free_reg(HashSet::from([base_reg.clone(), index_reg.clone()]));
             visitor.add_instr(Box::new(RiscvOpRegRegRegInstr {
                 op_type: RiscvOpType::Add,
                 rd: result_reg.clone(), 
                 rs1: base_reg, 
+                rs2: index_reg,
+            }));
+            visitor.put_a_result(inst, result_reg.clone());
+            Some(result_reg)
+        }
+        ValueKind::GetPtr(get_ptr) => {
+            let index_reg = generate_asm(get_ptr.index(), visitor, func_data).unwrap(); 
+            let base_reg = generate_asm(get_ptr.src(), visitor, func_data).unwrap();
+            let base_size = match func_data.dfg().value(get_ptr.src()).ty().kind() {
+                koopa::ir::TypeKind::Pointer(pointer_inner) => {
+                    pointer_inner.size()
+                } 
+                _ => { panic!("bad GetPtr") }
+            };
+            visitor.add_instr(Box::new(RiscvOpRegImmInstr {
+                op_type: RiscvOpType::LoadImm,
+                reg: RiscvReg::T0,
+                imm: base_size as i32,
+            }));
+            visitor.add_instr(Box::new(RiscvOpRegRegRegInstr {
+                op_type: RiscvOpType::Mul,
+                rd: index_reg.clone(),
+                rs1: index_reg.clone(),
                 rs2: RiscvReg::T0,
+            }));
+            let result_reg = visitor.get_a_free_reg(HashSet::from([base_reg.clone(), index_reg.clone()]));
+            visitor.add_instr(Box::new(RiscvOpRegRegRegInstr {
+                op_type: RiscvOpType::Add,
+                rd: result_reg.clone(), 
+                rs1: base_reg, 
+                rs2: index_reg,
             }));
             visitor.put_a_result(inst, result_reg.clone());
             Some(result_reg)
@@ -648,11 +717,11 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 Some(local_reg)
             } else {
                 match func_data.dfg().value(load.src()).kind() {
-                    koopa::ir::ValueKind::GetElemPtr(_) => {
+                    koopa::ir::ValueKind::GetElemPtr(_) | koopa::ir::ValueKind::GetPtr(_) => {
                         // 数组加载
                         let ptr_reg = generate_asm(load.src(), visitor, func_data).unwrap();
                         let result_reg = visitor.get_a_free_reg(HashSet::from([ptr_reg.clone()]));
-                        visitor.add_instr(Box::new(RiscvOpRegRegImmInstr {
+                        visitor.add_instr(Box::new(RiscvLoadStoreInstr {
                             op_type: RiscvOpType::LoadWord,
                             rd: result_reg.clone(),
                             rs: ptr_reg,
@@ -675,33 +744,52 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                 koopa::ir::ValueKind::Aggregate(aggregate) => {
                     // 数组初始化
                     let base_reg = generate_asm(store.dest(), visitor, func_data).unwrap();
-                    let mut offset = 0;
-                    for elem in aggregate.elems() {
-                        match func_data.dfg().value(*elem).kind() {
+                    let mut int_vec: Vec<i32> = Vec::new();
+                    let mut value_stack: Vec<koopa::ir::Value> = Vec::new();
+                    for elem in aggregate.elems().iter().rev() {
+                        value_stack.push(*elem);
+                    }
+                    while let Some(top_value) = value_stack.pop() {
+                        match func_data.dfg().value(top_value).kind() {
                             koopa::ir::ValueKind::Integer(int) => {
-                                visitor.add_instr(Box::new(RiscvOpRegImmInstr{
-                                    op_type: RiscvOpType::LoadImm,
-                                    reg: RiscvReg::T0,
-                                    imm: int.value() as i32,
-                                }));
-                                visitor.add_instr(Box::new(RiscvOpRegRegImmInstr{
-                                    op_type: RiscvOpType::StoreWord,
-                                    rs: base_reg.clone(),
-                                    rd: RiscvReg::T0,
-                                    imm: offset,
-                                }));
+                                int_vec.push(int.value() as i32);
                             }
-                            _ => {
-                                let elem_reg = generate_asm(*elem, visitor, func_data).unwrap();
-                                visitor.add_instr(Box::new(RiscvOpRegRegImmInstr{
-                                    op_type: RiscvOpType::StoreWord,
-                                    rs: base_reg.clone(),
-                                    rd: elem_reg,
-                                    imm: offset,
-                                }));
+                            koopa::ir::ValueKind::Aggregate(inner_aggregate) => {
+                                for inner_elem in inner_aggregate.elems().iter().rev() {
+                                    value_stack.push(*inner_elem);
+                                }
                             }
+                            _ => { panic!("not support aggregate value yet") }
                         }
-                        offset += PTR_SIZE as i32;
+                    }
+                    let mut offset = 0;
+                    let mut working_base_reg = base_reg.clone();
+                    for int in int_vec {
+                        visitor.add_instr(Box::new(RiscvOpRegImmInstr{
+                            op_type: RiscvOpType::LoadImm,
+                            reg: RiscvReg::T0,
+                            imm: int,
+                        }));
+                        visitor.add_instr(Box::new(RiscvLoadStoreInstr{
+                            op_type: RiscvOpType::StoreWord,
+                            rs: base_reg.clone(),
+                            rd: RiscvReg::T0,
+                            imm: offset,
+                        }));   
+                        if offset + PTR_SIZE as i32 >= IMM_UPPER_BOUND {
+                            if working_base_reg == base_reg {
+                                working_base_reg = visitor.get_a_free_reg(HashSet::from([base_reg.clone()]))
+                            }
+                            visitor.add_instr(Box::new(RiscvOpRegRegImmInstr {
+                                op_type: RiscvOpType::Addi,
+                                rd: working_base_reg.clone(),
+                                rs: working_base_reg.clone(),
+                                imm: offset,
+                            }));
+                            offset = PTR_SIZE as i32;
+                        } else {
+                            offset += PTR_SIZE as i32;
+                        }
                     }
                     None
                 }
@@ -724,10 +812,10 @@ fn generate_asm(inst: koopa::ir::Value, visitor: &mut AsmVisitor, func_data: &ko
                         None
                     } else {
                         match func_data.dfg().value(store.dest()).kind() {
-                            koopa::ir::ValueKind::GetElemPtr(_) => {
+                            koopa::ir::ValueKind::GetElemPtr(_) | koopa::ir::ValueKind::GetPtr(_) => {
                                 // 数组保存
                                 let ptr_reg = generate_asm(store.dest(), visitor, func_data).unwrap();
-                                visitor.add_instr(Box::new(RiscvOpRegRegImmInstr {
+                                visitor.add_instr(Box::new(RiscvLoadStoreInstr {
                                     op_type: RiscvOpType::StoreWord,
                                     rs: ptr_reg,
                                     rd: source_reg,

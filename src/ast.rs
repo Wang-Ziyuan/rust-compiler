@@ -31,6 +31,8 @@ pub struct FuncFParams {
 pub struct FuncFParam {
     pub base_type: AstType,
     pub ident: String,
+    pub is_array_param: bool,
+    pub array_size_exprs: Vec<Box<ConstExpr>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,7 +190,7 @@ impl InitVal {
 
 #[derive(Debug)]
 pub enum Stmt {
-    ReturnStmt(Box<Expr>),
+    ReturnStmt(Option<Box<Expr>>),
     AssignStmt(LVal, Box<Expr>),
     BlockStmt(Box<Block>),
     ExprStmt(Box<Expr>),
@@ -449,6 +451,21 @@ impl AstVisitor {
         None
     }
 
+    fn get_array_type(&self, ident: &str) -> Option<VType> {
+        for array_table in self.array_table.iter().rev() {
+            match array_table.get(ident) {
+                Some(ArrayTableItem { value_type,.. }) => {
+                    return Some(value_type.clone());
+                }
+                _ => {},
+            }  
+        }
+        if let Some(ArrayTableItem { value_type,.. }) = self.global_array_table.get(ident) {
+            return Some(value_type.clone());
+        }
+        None
+    }
+
     fn get_var_value(&self, ident: &str) -> Option<i32> {
         for var_table in self.var_table.iter().rev() {
             match var_table.get(ident) {
@@ -464,7 +481,7 @@ impl AstVisitor {
                 _ => {},
             }
         }
-        if let Some(VarTableItem { value_type, num}) = self.global_var_table.get(ident) {
+        if let Some(VarTableItem { value_type: _, num}) = self.global_var_table.get(ident) {
             return Some(*num);
         }
         None
@@ -478,11 +495,11 @@ impl AstVisitor {
         }
     }
 
-    fn add_array_value(&mut self, ident: &str, array_size: Vec<usize>, array_nums: Vec<i32>, value_type: VType, block_tag: Option<usize>) {
+    fn add_array_value(&mut self, ident: &str, array_size: Vec<usize>, value_type: VType, block_tag: Option<usize>) {
         if let Some(block_index) = block_tag {
-            self.array_table[block_index].insert(ident.to_string(), ArrayTableItem { value_type, array_size, flat_array_nums: array_nums });
+            self.array_table[block_index].insert(ident.to_string(), ArrayTableItem { value_type, array_size });
         } else {
-            self.array_table[self.table_index - 1].insert(ident.to_string(), ArrayTableItem { value_type, array_size, flat_array_nums: array_nums });
+            self.array_table[self.table_index - 1].insert(ident.to_string(), ArrayTableItem { value_type, array_size });
         }
     }
 
@@ -531,7 +548,6 @@ struct VarTableItem {
 struct ArrayTableItem {
     pub value_type: VType,
     pub array_size: Vec<usize>,
-    pub flat_array_nums: Vec<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -588,9 +604,8 @@ impl GenerateIR for CompUnit {
                                 }
                                 ConstInitVal::ArrayConstInitVals(_) => {
                                     let array_nums = const_def.const_init_val.get_const_array_num(&mut visitor, &array_size_num);
-                                    visitor.global_array_table.insert(const_var_name.clone(), ArrayTableItem { value_type: VType::ConstVal, flat_array_nums: array_nums.clone(), array_size: array_size_num.clone() });
-                                    let array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| program.new_value().integer(*num)).collect();
-                                    let array_elems_value = program.new_value().aggregate(array_elems);
+                                    visitor.global_array_table.insert(const_var_name.clone(), ArrayTableItem { value_type: VType::ConstVal, array_size: array_size_num.clone() });
+                                    let array_elems_value = get_nested_aggregate_value_global(&mut program, &array_nums, &array_size_num);
                                     let const_var_value = program.new_value().global_alloc(array_elems_value);
                                     visitor.global_variable_koopa_table.insert(const_var_name.clone(), const_var_value);
                                     program.set_value_name(const_var_value, Some(format!("@{}", const_var_name)));
@@ -616,9 +631,12 @@ impl GenerateIR for CompUnit {
                                         let array_size = array_size_expr.compute_expr_val(&mut visitor) as usize;
                                         array_size_num.push(array_size);
                                     }
-                                    let total_array_size = array_size_num.iter().product();
-                                    visitor.global_array_table.insert(ident.clone(), ArrayTableItem { value_type: VType::VarVal, flat_array_nums: vec![0; total_array_size], array_size: array_size_num.clone() });
-                                    var_value = program.new_value().zero_init(Type::get_array(basic_type.clone(), total_array_size));
+                                    visitor.global_array_table.insert(ident.clone(), ArrayTableItem { value_type: VType::VarVal, array_size: array_size_num.clone() });
+                                    let mut inner_type = basic_type.clone();
+                                    for i in (0..array_size_num.len()).rev() {
+                                        inner_type = Type::get_array(inner_type, array_size_num[i]);
+                                    }
+                                    var_value = program.new_value().zero_init(inner_type);
                                 }
                             }
                             VarDef::IdentWithInit(ident, init_val, const_expr_vec) => {
@@ -643,9 +661,8 @@ impl GenerateIR for CompUnit {
                                         }
                                         InitVal::ArrayInitVals(_) => {
                                             let array_nums = init_val.get_array_num(&mut visitor, &array_size_num);
-                                            visitor.global_array_table.insert(var_name.clone(), ArrayTableItem { value_type: VType::VarVal, flat_array_nums: array_nums.clone(), array_size: array_size_num.clone() });
-                                            let array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| program.new_value().integer(*num)).collect();
-                                            var_value = program.new_value().aggregate(array_elems);
+                                            visitor.global_array_table.insert(var_name.clone(), ArrayTableItem { value_type: VType::VarVal, array_size: array_size_num.clone() });
+                                            var_value = get_nested_aggregate_value_global(&mut program, &array_nums, &array_size_num);
                                         }
                                     }
                                 }
@@ -674,28 +691,56 @@ fn add_basic_block(func_data: &mut FunctionData, basic_block: &koopa::ir::BasicB
     let _ = func_data.layout_mut().bbs_mut().push_key_back(*basic_block);
 }
 
-fn build_array_index_value(func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, index_expr_values: &[koopa::ir::Value], array_size: &[usize]) -> koopa::ir::Value {
-    if index_expr_values.len() != array_size.len() {
-        panic!("array index expr num not match array size num");
+fn get_nested_aggregate_value_global(program: &mut koopa::ir::Program, array_nums: &[i32], array_size_num: &[usize]) -> koopa::ir::Value {
+    let mut array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| program.new_value().integer(*num)).collect();
+    for i in (1..array_size_num.len()).rev() {
+        let mut tmp_array_elems: Vec<koopa::ir::Value> = vec![];
+        let mut begin_index = 0;
+        while begin_index < array_elems.len() {
+            tmp_array_elems.push(program.new_value().aggregate(array_elems[begin_index..begin_index+array_size_num[i]].to_vec()));
+            begin_index += array_size_num[i];
+        }
+        array_elems = tmp_array_elems;
     }
-    if index_expr_values.len() == 1 {
-        return index_expr_values[0].clone();
+    program.new_value().aggregate(array_elems)
+}
+
+fn get_nested_aggregate_value_local(func_data: &mut FunctionData, array_nums: &[i32], array_size_num: &[usize]) -> koopa::ir::Value {
+    let mut array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| func_data.dfg_mut().new_value().integer(*num)).collect();
+    for i in (1..array_size_num.len()).rev() {
+        let mut tmp_array_elems: Vec<koopa::ir::Value> = vec![];
+        let mut begin_index = 0;
+        while begin_index < array_elems.len() {
+            tmp_array_elems.push(func_data.dfg_mut().new_value().aggregate(array_elems[begin_index..begin_index+array_size_num[i]].to_vec()));
+            begin_index += array_size_num[i];
+        }
+        array_elems = tmp_array_elems;
     }
-    let mut total_times = array_size[array_size.len() - 1];
-    let mut result_value = index_expr_values[index_expr_values.len() - 1];
-    for i in (0..index_expr_values.len() - 1).rev() {
-        let num_value = func_data.dfg_mut().new_value().integer(total_times as i32);
-        let mul_result_value = func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Mul, index_expr_values[i], num_value);
-        add_instr(func_data, basic_block, mul_result_value);
-        result_value = func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Add, result_value, mul_result_value);
-        add_instr(func_data, basic_block, result_value);
-        total_times *= array_size[i];
+    func_data.dfg_mut().new_value().aggregate(array_elems)
+}
+
+fn is_function_param(func_data: &FunctionData, test_value: &koopa::ir::Value) -> bool {
+    for param in func_data.params() {
+        if *param == *test_value {
+            return true;
+        }
     }
-    result_value
+    false
 }
 
 fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, visitor: &mut AstVisitor) {
-    let params_type: Vec<Type> = func_def.func_params.params.iter().map(|param| param.base_type.to_koopa_type()).collect();
+    let params_type: Vec<Type> = func_def.func_params.params.iter().map(|param| 
+        if param.is_array_param {
+            let mut inner_type = param.base_type.to_koopa_type();
+            for i in (0..param.array_size_exprs.len()).rev() {
+                let array_size = param.array_size_exprs[i].compute_expr_val(visitor) as usize;
+                inner_type = Type::get_array(inner_type, array_size);
+            }
+            // println!("adding func param {} with type {:?}", param.ident, inner_type);
+            Type::get_pointer(inner_type)
+        } else {
+            param.base_type.to_koopa_type()
+        }).collect();
     let func = program.new_func(FunctionData::new(
         format!("@{}", func_def.ident),
         params_type.clone(),
@@ -707,8 +752,19 @@ fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, vi
     visitor.enter_block();
     for i in 0..params_type.len() {
         let param = &func_def.func_params.params[i];
-        visitor.add_var_value(param.ident.as_str(), i as i32, VType::VarVal, None);
-        let func_param = func_data.params()[i];
+        let mut func_param = func_data.params()[i];
+        if param.is_array_param {
+            visitor.add_array_value(param.ident.as_str(), param.array_size_exprs.iter().map(
+                |array_size_expr| array_size_expr.compute_expr_val(visitor) as usize).collect(),
+                VType::VarVal, None);
+        } else {
+            visitor.add_var_value(param.ident.as_str(), i as i32, VType::VarVal, None);
+            let param_var_def = func_data.dfg_mut().new_value().alloc(params_type[i].clone());
+            add_instr(&mut func_data, &mut entry, param_var_def);
+            let store_value = func_data.dfg_mut().new_value().store(func_param, param_var_def);
+            add_instr(&mut func_data, &mut entry, store_value);
+            func_param = param_var_def;
+        }
         visitor.combine_var_koopa_value(param.ident.as_str(), func_param);
     }
     let func_value = generate_ir_block(&func_def.block, &mut func_data, &mut entry, visitor);
@@ -751,12 +807,15 @@ fn generate_ir_decl(decl: &Decl, func_data: &mut FunctionData, basic_block: &mut
 }
 
 fn generate_ir_const_decl(const_decl: &ConstDecl, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+    let basic_type = const_decl.base_type.to_koopa_type();
     for const_def in &const_decl.const_defs {
-        generate_ir_const_def(const_def, func_data, basic_block, visitor);
+        generate_ir_const_def(const_def, func_data, basic_block, visitor, basic_type.clone());
     }
 }
 
-fn generate_ir_const_def(const_def: &ConstDef, _func_data: &mut FunctionData, _basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) {
+fn generate_ir_const_def(const_def: &ConstDef, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor, 
+    base_type: koopa::ir::Type) {
     let const_var_name = const_def.ident.clone();
     if const_def.array_size_exprs.is_empty() {
         match &const_def.const_init_val {
@@ -780,7 +839,14 @@ fn generate_ir_const_def(const_def: &ConstDef, _func_data: &mut FunctionData, _b
             }
             ConstInitVal::ArrayConstInitVals(_) => {
                 let array_nums = const_def.const_init_val.get_const_array_num(&visitor, &array_size_num);
-                visitor.add_array_value(&const_var_name, array_size_num, array_nums, VType::ConstVal, None);
+                visitor.add_array_value(&const_var_name, array_size_num.clone(), VType::ConstVal, None);
+                let array_elems_value = get_nested_aggregate_value_local(func_data, &array_nums, &array_size_num);
+                let inner_type = func_data.dfg().value(array_elems_value).ty().clone();
+                let const_arr_value = func_data.dfg_mut().new_value().alloc(inner_type);
+                add_instr(func_data, basic_block, const_arr_value);
+                let store_value = func_data.dfg_mut().new_value().store(array_elems_value, const_arr_value);
+                add_instr(func_data, basic_block, store_value);
+                visitor.combine_var_koopa_value(&const_var_name, const_arr_value);
             }
         }
     }
@@ -809,9 +875,12 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
                     let array_size = array_size_expr.compute_expr_val(visitor) as usize;
                     array_size_num.push(array_size);
                 }
-                let total_array_size = array_size_num.iter().product();
-                visitor.add_array_value(ident, array_size_num, vec![0; total_array_size], VType::VarValUninit, None);
-                let def_value = func_data.dfg_mut().new_value().alloc(Type::get_array(basic_type.clone(), total_array_size));
+                visitor.add_array_value(ident, array_size_num.clone(), VType::VarValUninit, None);
+                let mut inner_type = basic_type.clone();
+                for i in (0..array_size_num.len()).rev() {
+                    inner_type = Type::get_array(inner_type, array_size_num[i]);
+                }
+                let def_value = func_data.dfg_mut().new_value().alloc(inner_type);
                 add_instr(func_data, basic_block, def_value);
                 visitor.combine_var_koopa_value(ident, def_value);
             }
@@ -835,20 +904,19 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
                     let array_size = array_size_expr.compute_expr_val(&visitor) as usize;
                     array_size_num.push(array_size);
                 }
-                let total_array_size = array_size_num.iter().product();
                 match &init_val {
                     InitVal::SingleExpr(_) => {
                         panic!("use expr to init global const array");
                     }
                     InitVal::ArrayInitVals(_) => {
                         let array_nums = init_val.get_array_num(&visitor, &array_size_num);
-                        let array_elems: Vec<koopa::ir::Value> = array_nums.iter().map(|num| func_data.dfg_mut().new_value().integer(*num)).collect();
-                        let array_elems_value = func_data.dfg_mut().new_value().aggregate(array_elems);
-                        let def_value = func_data.dfg_mut().new_value().alloc(Type::get_array(basic_type.clone(), total_array_size));
+                        let array_elems_value = get_nested_aggregate_value_local(func_data, &array_nums, &array_size_num);
+                        let inner_type = func_data.dfg().value(array_elems_value).ty().clone();
+                        let def_value = func_data.dfg_mut().new_value().alloc(inner_type);
                         add_instr(func_data, basic_block, def_value);
                         let store_value = func_data.dfg_mut().new_value().store(array_elems_value, def_value);
                         add_instr(func_data, basic_block, store_value);
-                        visitor.add_array_value(ident, array_size_num, array_nums, VType::VarVal, None);
+                        visitor.add_array_value(ident, array_size_num, VType::VarVal, None);
                         visitor.combine_var_koopa_value(ident, def_value);
                     }
                 }
@@ -860,9 +928,13 @@ fn generate_ir_var_def(var_def: &VarDef, func_data: &mut FunctionData,
 fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor) 
     -> Option<koopa::ir::Value> {
     match stmt {
-        Stmt::ReturnStmt(expr) => {
-            let ans = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
-            let ret = func_data.dfg_mut().new_value().ret(Some(ans));
+        Stmt::ReturnStmt(expr_option) => {
+            let ret = if let Some(expr) = expr_option {
+                let ans = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
+                func_data.dfg_mut().new_value().ret(Some(ans))
+            } else {
+                func_data.dfg_mut().new_value().ret(None)
+            };
             add_instr(func_data, basic_block, ret);
             Some(ret)
         }
@@ -878,13 +950,39 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
                     let index_expr_value = generate_ir_expr(index_expr, func_data, basic_block, visitor).unwrap();
                     index_expr_values.push(index_expr_value);
                 }
-                let (lval_value, _block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
+                let (lval_value, block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
                 let (arr_size_vec, _block_index) = visitor.get_array_size(lval.ident.as_str()).unwrap();
-                let index_value = build_array_index_value(func_data, basic_block, &index_expr_values, &arr_size_vec);
-                let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(lval_value, index_value);
-                add_instr(func_data, basic_block, array_elem_value);
-                let assign = func_data.dfg_mut().new_value().store(expr_value, array_elem_value);
-                add_instr(func_data, basic_block, assign);
+                let is_array_param = if block_index >= visitor.table_index {
+                    false
+                } else {
+                    is_function_param(func_data, &lval_value)
+                };
+                if !is_array_param {
+                    // 定义的数组
+                    let mut array_elem_value = lval_value;
+                    for i in 0..index_expr_values.len() {
+                        array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, index_expr_values[i]);
+                        add_instr(func_data, basic_block, array_elem_value);
+                    }
+                    let assign = func_data.dfg_mut().new_value().store(expr_value, array_elem_value);
+                    add_instr(func_data, basic_block, assign);
+                } else {
+                    // 数组参数
+                    let ptr_value = func_data.dfg_mut().new_value().get_ptr(lval_value, index_expr_values[0]);
+                    add_instr(func_data, basic_block, ptr_value);
+                    if index_expr_values.len() > 1 {
+                        let mut array_elem_value = ptr_value;
+                        for i in 1..index_expr_values.len() {
+                            array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, index_expr_values[i]);
+                            add_instr(func_data, basic_block, array_elem_value);
+                        }
+                        let assign = func_data.dfg_mut().new_value().store(expr_value, array_elem_value);
+                        add_instr(func_data, basic_block, assign);
+                    } else {
+                        let assign = func_data.dfg_mut().new_value().store(expr_value, ptr_value);
+                        add_instr(func_data, basic_block, assign);
+                    }
+                }
             }
             None
         }
@@ -1169,50 +1267,131 @@ fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut Function
             Some(func_data.dfg_mut().new_value().integer(*num))
         }
         PrimaryExpr::LVal(l_val) => {
-            if l_val.array_index_exprs.is_empty() {
-                // 变量
-                match visitor.get_var_type(l_val.ident.as_str()) {
-                    Some(VType::ConstVal) => {
-                        let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
-                        Some(func_data.dfg_mut().new_value().integer(l_val_value))
-                    }
-                    Some(VType::VarVal) | Some(VType::VarValUninit) => {
-                        let (source_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
-                        if block_index >= visitor.table_index {
-                            // 全局变量
+            // println!("generate l_val: {:?} of function : {}", l_val, func_data.name());
+            generate_ir_lval(l_val, func_data, basic_block, visitor)
+        }
+    }
+}
+
+fn generate_ir_lval(l_val: &LVal, func_data: &mut FunctionData,
+    basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor)
+    -> Option<koopa::ir::Value> {
+    if let Some(vtype) = visitor.get_var_type(l_val.ident.as_str()) {
+        // 变量
+        match vtype {
+            VType::ConstVal => {
+                let l_val_value = visitor.get_var_value(&l_val.ident).unwrap();
+                Some(func_data.dfg_mut().new_value().integer(l_val_value))
+            }
+            VType::VarVal | VType::VarValUninit => {
+                let (source_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+                if block_index >= visitor.table_index {
+                    // 全局变量
+                    let load_value = func_data.dfg_mut().new_value().load(source_value);
+                    add_instr(func_data, basic_block, load_value);
+                    Some(load_value)
+                } else {
+                    match func_data.dfg().value(source_value).ty().kind() {
+                        koopa::ir::TypeKind::Pointer(_) => {
                             let load_value = func_data.dfg_mut().new_value().load(source_value);
                             add_instr(func_data, basic_block, load_value);
                             Some(load_value)
-                        } else {
-                            match func_data.dfg().value(source_value).ty().kind() {
-                                koopa::ir::TypeKind::Pointer(_) => {
-                                    let load_value = func_data.dfg_mut().new_value().load(source_value);
-                                    add_instr(func_data, basic_block, load_value);
-                                    Some(load_value)
-                                } 
-                                _ => Some(source_value)
-                            }
-                        }
+                        } 
+                        _ => Some(source_value)
                     }
-                    _ => unreachable!(),
                 }
-            } else {
-                // 数组 
-                let mut index_expr_values: Vec<koopa::ir::Value> = vec![];
-                for index_expr in &l_val.array_index_exprs {
-                    let index_expr_value = generate_ir_expr(index_expr, func_data, basic_block, visitor).unwrap();
-                    index_expr_values.push(index_expr_value);
+            }
+        }
+    } else {
+        // 数组 
+        let mut index_expr_values: Vec<koopa::ir::Value> = vec![];
+        for index_expr in &l_val.array_index_exprs {
+            let index_expr_value = generate_ir_expr(index_expr, func_data, basic_block, visitor).unwrap();
+            index_expr_values.push(index_expr_value);
+        }
+        let (lval_value, block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
+        let (arr_size_vec, _block_index) = visitor.get_array_size(l_val.ident.as_str()).unwrap();
+        let is_array_param = if block_index >= visitor.table_index {
+            false
+        } else {
+            is_function_param(func_data, &lval_value)
+        };
+        if !is_array_param {
+            // 定义的数组
+            assert!(index_expr_values.len() <= arr_size_vec.len());
+            if index_expr_values.len() == arr_size_vec.len() {
+                // 取值
+                let mut array_elem_value = lval_value;
+                for index_value in &index_expr_values {
+                    array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, *index_value);
+                    add_instr(func_data, basic_block, array_elem_value);
                 }
-                let (lval_value, _block_index) = visitor.get_var_koopa_value(l_val.ident.as_str()).unwrap();
-                let (arr_size_vec, _block_index) = visitor.get_array_size(l_val.ident.as_str()).unwrap();
-                let index_value = build_array_index_value(func_data, basic_block, &index_expr_values, &arr_size_vec);
-                let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(lval_value, index_value);
-                add_instr(func_data, basic_block, array_elem_value);
                 let array_num_value = func_data.dfg_mut().new_value().load(array_elem_value);
                 add_instr(func_data, basic_block, array_num_value);
                 Some(array_num_value)
+            } else {
+                // 部分解引用，数组传参
+                let mut array_elem_value = lval_value;
+                index_expr_values.push(func_data.dfg_mut().new_value().integer(0));
+                for index_value in &index_expr_values {
+                    array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, *index_value);
+                    add_instr(func_data, basic_block, array_elem_value);
+                }
+                // println!("partial dereference array elem value type: {:?}", func_data.dfg().value(array_elem_value).ty());
+                Some(array_elem_value)
             }
-        }
+        } else {
+            // 数组参数
+            let ptr_value = if index_expr_values.len() > 0 {
+                func_data.dfg_mut().new_value().get_ptr(lval_value, index_expr_values[0])
+            } else {
+                let zero_value = func_data.dfg_mut().new_value().integer(0);
+                func_data.dfg_mut().new_value().get_ptr(lval_value, zero_value)
+            };
+            add_instr(func_data, basic_block, ptr_value);
+            assert!(index_expr_values.len() <= arr_size_vec.len() + 1);
+            if index_expr_values.len() == arr_size_vec.len() + 1 {
+                // 取值
+                let array_num_value = if arr_size_vec.len() == 0 {
+                    func_data.dfg_mut().new_value().load(ptr_value)
+                } else {
+                    let mut array_elem_value = ptr_value;
+                    for index_value in &index_expr_values[1..] {
+                        array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, *index_value);
+                        add_instr(func_data, basic_block, array_elem_value);
+                    }
+                    func_data.dfg_mut().new_value().load(array_elem_value)
+                };
+                add_instr(func_data, basic_block, array_num_value);
+                Some(array_num_value)
+            } else {
+                // 部分解引用，数组传参
+                // if index_expr_values.len() <= 1 {
+                //     let zero_value = func_data.dfg_mut().new_value().integer(0);
+                //     let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(ptr_value, zero_value);
+                //     add_instr(func_data, basic_block, array_elem_value);
+                //     Some(array_elem_value)
+                // } else {
+                //     let index_value = partial_dereference_array_index_value(func_data, basic_block, &index_expr_values[1..], &arr_size_vec);
+                //     let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(ptr_value, index_value);
+                //     add_instr(func_data, basic_block, array_elem_value);
+                //     Some(array_elem_value)
+                // }
+                if index_expr_values.len() == 0 {
+                    Some(ptr_value)
+                } else {
+                    let mut array_elem_value = ptr_value;
+                    if index_expr_values.len() == 1 {
+                        index_expr_values.push(func_data.dfg_mut().new_value().integer(0));
+                    }
+                    for index_value in &index_expr_values[1..] {
+                        array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, *index_value);
+                        add_instr(func_data, basic_block, array_elem_value);
+                    }
+                    Some(array_elem_value)
+                }
+            }        
+        }         
     }
 }
 

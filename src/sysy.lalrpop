@@ -51,7 +51,17 @@ FuncFParams: FuncFParams = {
 }
 
 FuncFParam: FuncFParam = {
-  <base_type: AstType> <ident: Ident> => FuncFParam { <> },
+  <base_type: AstType> <ident: Ident> => FuncFParam { base_type, ident, is_array_param: false, array_size_exprs: vec![] },
+  <base_type: AstType> <ident: Ident> "[" "]" => {
+    FuncFParam { base_type, ident, is_array_param: true, array_size_exprs: vec![] }
+  },
+  <base_type: AstType> <ident: Ident> "[" "]" "[" <first: ConstExpr> "]" <rest: ("[" ConstExpr "]")*> => {
+    let mut array_size_exprs = vec![first];
+    for (_, const_expr, _) in rest {
+      array_size_exprs.push(const_expr);
+    }
+    FuncFParam { base_type, ident, is_array_param: true, array_size_exprs }
+  }
 }
 
 AstType: AstType = {
@@ -161,7 +171,8 @@ Stmt: Stmt = {
 }
 
 OtherStmt: Stmt = {
-  "return" <expr: Expr> ";" => Stmt::ReturnStmt(<>),
+  "return" <expr: Expr> ";" => Stmt::ReturnStmt(Some(<>)),
+  "return" ";" => Stmt::ReturnStmt(None),
   <l_val: LVal> "=" <expr: Expr> ";" => Stmt::AssignStmt(<>),
   ";" => Stmt::EmptyStmt,
   <block: Block> => Stmt::BlockStmt(Box::new(<>)),
