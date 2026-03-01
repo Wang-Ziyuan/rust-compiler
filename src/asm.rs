@@ -242,10 +242,6 @@ impl<'a> AsmVisitor<'a> {
         self.prologue.push(instr);
     }
 
-    fn add_epilogue(&mut self, instr: Box<dyn RiscvInstr>) {
-        self.epilogue.push(instr);
-    }
-
     fn push_function_to_final_instr(&mut self) {
         self.final_instrs.append(&mut self.prologue);
         self.final_instrs.append(&mut self.instrs);

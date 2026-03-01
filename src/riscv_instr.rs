@@ -38,7 +38,6 @@ pub enum RiscvOpType {
     Mul,
     Or,
     Seqz,
-    Slli,
     Slt,
     Sltu,
     StoreWord,
@@ -64,7 +63,6 @@ impl fmt::Display for RiscvOpType {
             RiscvOpType::Mul => write!(f, "mul"),
             RiscvOpType::Or => write!(f, "or"),
             RiscvOpType::Seqz => write!(f, "seqz"),
-            RiscvOpType::Slli => write!(f, "slli"),
             RiscvOpType::Slt => write!(f, "slt"),
             RiscvOpType::Sltu => write!(f, "sltu"),
             RiscvOpType::StoreWord => write!(f, "sw"),
@@ -79,7 +77,7 @@ pub enum RiscvReg {
     A0 = 0, A1, A2, A3, A4, A5, A6, A7,
     T0, T1, T2, T3, T4, T5, T6,
 
-    X0, SP, RA, FP,
+    X0, SP, RA,
 }
 
 #[derive(PartialEq, Eq)]
@@ -119,7 +117,6 @@ impl RiscvReg {
             RiscvReg::X0 => RiscvRegKeeper::None, 
             RiscvReg::SP => RiscvRegKeeper::Callee,
             RiscvReg::RA => RiscvRegKeeper::Caller,
-            RiscvReg::FP => RiscvRegKeeper::Callee,
         }
     }
 }
@@ -145,7 +142,6 @@ impl fmt::Display for RiscvReg {
             RiscvReg::X0 => write!(f, "x0"),
             RiscvReg::SP => write!(f, "sp"),
             RiscvReg::RA => write!(f, "ra"),
-            RiscvReg::FP => write!(f, "fp"),
         }
     }
 }

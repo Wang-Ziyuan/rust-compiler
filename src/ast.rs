@@ -1,6 +1,6 @@
 use koopa::ir::{FunctionData, Type, builder::{BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder}};
 use core::panic;
-use std::{array, collections::HashMap};
+use std::{collections::HashMap};
 use crate::sysy_decl::*;
 
 #[derive(Debug)]
@@ -46,7 +46,6 @@ impl AstType {
         match self {
             AstType::Int => Type::get_i32(),
             AstType::Void => Type::get_unit(),
-            _ => unreachable!(),
         }
     }
 }
@@ -239,7 +238,6 @@ impl BinaryOpLevel1 {
             BinaryOpLevel1::Mul => koopa::ir::BinaryOp::Mul,
             BinaryOpLevel1::Div => koopa::ir::BinaryOp::Div,
             BinaryOpLevel1::Mod => koopa::ir::BinaryOp::Mod,
-            _ => unreachable!(),
         }
     }
 }
@@ -255,7 +253,6 @@ impl BinaryOpLevel2 {
         match self {
             BinaryOpLevel2::Add => koopa::ir::BinaryOp::Add,
             BinaryOpLevel2::Sub => koopa::ir::BinaryOp::Sub,
-            _ => unreachable!(),
         }
     }
 }
@@ -275,7 +272,6 @@ impl RelOp {
             RelOp::Greater => koopa::ir::BinaryOp::Gt,
             RelOp::Leq => koopa::ir::BinaryOp::Le,
             RelOp::Geq => koopa::ir::BinaryOp::Ge,
-            _ => unreachable!(),
         }
     }
 }
@@ -291,7 +287,6 @@ impl EqOp {
         match self {
             EqOp::Eq => koopa::ir::BinaryOp::Eq,
             EqOp::Neq => koopa::ir::BinaryOp::NotEq,
-            _ => unreachable!(),
         }
     }
 }
@@ -451,6 +446,7 @@ impl AstVisitor {
         None
     }
 
+    #[allow(dead_code)]
     fn get_array_type(&self, ident: &str) -> Option<VType> {
         for array_table in self.array_table.iter().rev() {
             match array_table.get(ident) {
@@ -815,7 +811,7 @@ fn generate_ir_const_decl(const_decl: &ConstDecl, func_data: &mut FunctionData, 
 
 fn generate_ir_const_def(const_def: &ConstDef, func_data: &mut FunctionData,
     basic_block: &mut koopa::ir::BasicBlock, visitor: &mut AstVisitor, 
-    base_type: koopa::ir::Type) {
+    _base_type: koopa::ir::Type) {
     let const_var_name = const_def.ident.clone();
     if const_def.array_size_exprs.is_empty() {
         match &const_def.const_init_val {
@@ -951,7 +947,6 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
                     index_expr_values.push(index_expr_value);
                 }
                 let (lval_value, block_index) = visitor.get_var_koopa_value(lval.ident.as_str()).unwrap();
-                let (arr_size_vec, _block_index) = visitor.get_array_size(lval.ident.as_str()).unwrap();
                 let is_array_param = if block_index >= visitor.table_index {
                     false
                 } else {
@@ -1231,7 +1226,6 @@ fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData,
                 UnaryOp::Plus => right_value,
                 UnaryOp::Minus => func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Sub, zero, right_value),
                 UnaryOp::Not => func_data.dfg_mut().new_value().binary(koopa::ir::BinaryOp::Eq, zero, right_value),
-                _ => unreachable!(),
             };
             if (*unary_op) != UnaryOp::Plus {
                 add_instr(func_data, basic_block, op_value);
@@ -1252,7 +1246,6 @@ fn generate_ir_unary_expr(unary_expr: &UnaryExpr, func_data: &mut FunctionData,
                 Some(call_value)
             }
         }
-        _ => unreachable!(),
     }
 }
 
@@ -1531,8 +1524,7 @@ impl ComputeExpr for UnaryExpr {
                 }
             }
             UnaryExpr::FuncCallExpr(_, _) => { 
-                unreachable!();
-                -1
+                unreachable!()
             }
         }
     }
