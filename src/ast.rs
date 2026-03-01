@@ -732,7 +732,6 @@ fn generate_ir_func_def(func_def: &FuncDef, program: &mut koopa::ir::Program, vi
                 let array_size = param.array_size_exprs[i].compute_expr_val(visitor) as usize;
                 inner_type = Type::get_array(inner_type, array_size);
             }
-            // println!("adding func param {} with type {:?}", param.ident, inner_type);
             Type::get_pointer(inner_type)
         } else {
             param.base_type.to_koopa_type()
@@ -1260,7 +1259,6 @@ fn generate_ir_primary_expr(primary_expr: &PrimaryExpr, func_data: &mut Function
             Some(func_data.dfg_mut().new_value().integer(*num))
         }
         PrimaryExpr::LVal(l_val) => {
-            // println!("generate l_val: {:?} of function : {}", l_val, func_data.name());
             generate_ir_lval(l_val, func_data, basic_block, visitor)
         }
     }
@@ -1330,7 +1328,6 @@ fn generate_ir_lval(l_val: &LVal, func_data: &mut FunctionData,
                     array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(array_elem_value, *index_value);
                     add_instr(func_data, basic_block, array_elem_value);
                 }
-                // println!("partial dereference array elem value type: {:?}", func_data.dfg().value(array_elem_value).ty());
                 Some(array_elem_value)
             }
         } else {
@@ -1359,17 +1356,6 @@ fn generate_ir_lval(l_val: &LVal, func_data: &mut FunctionData,
                 Some(array_num_value)
             } else {
                 // 部分解引用，数组传参
-                // if index_expr_values.len() <= 1 {
-                //     let zero_value = func_data.dfg_mut().new_value().integer(0);
-                //     let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(ptr_value, zero_value);
-                //     add_instr(func_data, basic_block, array_elem_value);
-                //     Some(array_elem_value)
-                // } else {
-                //     let index_value = partial_dereference_array_index_value(func_data, basic_block, &index_expr_values[1..], &arr_size_vec);
-                //     let array_elem_value = func_data.dfg_mut().new_value().get_elem_ptr(ptr_value, index_value);
-                //     add_instr(func_data, basic_block, array_elem_value);
-                //     Some(array_elem_value)
-                // }
                 if index_expr_values.len() == 0 {
                     Some(ptr_value)
                 } else {
