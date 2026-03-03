@@ -988,7 +988,8 @@ fn generate_ir_stmt(stmt: &Stmt, func_data: &mut FunctionData, basic_block: &mut
             ret_value
         }
         Stmt::ExprStmt(expr) => {
-            generate_ir_expr(expr, func_data, basic_block, visitor)
+            generate_ir_expr(expr, func_data, basic_block, visitor);
+            None
         }
         Stmt::IfStmt(expr, then_stmt, else_stmt_adapter) => {
             let expr_value = generate_ir_expr(expr, func_data, basic_block, visitor).unwrap();
